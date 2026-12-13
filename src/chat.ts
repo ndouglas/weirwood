@@ -4,9 +4,19 @@ export type ChatEvent =
   | { kind: 'message'; convoId: string; senderDid: string; messageId: string; text: string; sentAt: Date }
   | { kind: 'begin'; convoId: string }
 
+/**
+ * `begin` events are LEVEL-triggered: a pending request re-surfaces on every
+ * poll until it is accepted or left, so the loop must handle them idempotently.
+ *
+ * `seedCursor` fast-forwards past retained history (events discarded) and
+ * returns the cursor to start polling from; call it on a fresh database so old
+ * messages are never replayed. `pollLog` reports `more: true` when logs were
+ * returned and the cursor advanced, so the caller can drain a backlog.
+ */
 export interface Chat {
   login(): Promise<void>
-  pollLog(cursor?: string): Promise<{ events: ChatEvent[]; cursor: string }>
+  seedCursor(): Promise<string>
+  pollLog(cursor?: string): Promise<{ events: ChatEvent[]; cursor: string; more: boolean }>
   accept(convoId: string): Promise<void>
   send(convoId: string, text: string): Promise<void>
   leave(convoId: string): Promise<void>
@@ -21,6 +31,13 @@ export class ChatError extends Error {
   }
 }
 
+/** Lexicon maxLength for a message, in UTF-8 bytes. */
+const MAX_PART_BYTES = 10_000
+/** Cap on listConvoRequests pages per poll. */
+export const MAX_REQUEST_PAGES = 5
+/** Cap on getLog pages while seeding. */
+const MAX_SEED_PAGES = 1000
+
 const segmenter = new Intl.Segmenter('en', { granularity: 'grapheme' })
 const graphemes = (s: string): string[] => Array.from(segmenter.segment(s), (x) => x.segment)
 
@@ -29,33 +46,53 @@ const graphemes = (s: string): string[] => Array.from(segmenter.segment(s), (x) 
  * sentence, then hard grapheme boundaries. Parts rejoin to the original exactly.
  */
 export function splitGraphemes(text: string, max = 1000): string[] {
-  const len = (s: string) => graphemes(s).length
-  const paragraphs = (s: string) => s.match(/[\s\S]*?(?:\n[ \t]*\n\s*|$)/g)!.filter((x) => x !== '')
+  const bytes = (s: string) => Buffer.byteLength(s, 'utf8')
+  const fits = (s: string) => graphemes(s).length <= max && bytes(s) <= MAX_PART_BYTES
+  const paragraphs = (s: string) => s.match(/[\s\S]*?(?:\r?\n[ \t]*\r?\n\s*|$)/g)!.filter((x) => x !== '')
   const sentences = (s: string) => s.match(/[^.!?]*[.!?]+["')\]]*\s*|[^.!?]+$/g) ?? [s]
+  /** Chunk by grapheme, capping both grapheme count and UTF-8 bytes. A lone grapheme over the byte cap stays whole. */
   const hard = (s: string) => {
-    const g = graphemes(s)
     const out: string[] = []
-    for (let i = 0; i < g.length; i += max) out.push(g.slice(i, i + max).join(''))
+    let cur = ''
+    let n = 0
+    let b = 0
+    for (const g of graphemes(s)) {
+      const gb = bytes(g)
+      if (n > 0 && (n + 1 > max || b + gb > MAX_PART_BYTES)) {
+        out.push(cur)
+        cur = ''
+        n = 0
+        b = 0
+      }
+      cur += g
+      n++
+      b += gb
+    }
+    if (cur !== '') out.push(cur)
     return out
   }
   const splitters = [paragraphs, sentences, hard]
 
   function split(s: string, level: number): string[] {
-    if (len(s) <= max) return [s]
+    if (fits(s)) return [s]
     const units = splitters[level](s).flatMap((u) => (level + 1 < splitters.length ? split(u, level + 1) : [u]))
     // greedily pack consecutive units
     const out: string[] = []
     let cur = ''
     let curLen = 0
+    let curBytes = 0
     for (const u of units) {
-      const n = len(u)
-      if (curLen > 0 && curLen + n > max) {
+      const n = graphemes(u).length
+      const ub = bytes(u)
+      if (curLen > 0 && (curLen + n > max || curBytes + ub > MAX_PART_BYTES)) {
         out.push(cur)
         cur = ''
         curLen = 0
+        curBytes = 0
       }
       cur += u
       curLen += n
+      curBytes += ub
     }
     if (cur !== '') out.push(cur)
     return out
@@ -108,7 +145,21 @@ export class BskyChat implements Chat {
     })
   }
 
-  async pollLog(cursor?: string): Promise<{ events: ChatEvent[]; cursor: string }> {
+  async seedCursor(): Promise<string> {
+    const { api } = this.chat()
+    return this.wrap('poll_failed', async () => {
+      let cursor = ''
+      for (let i = 0; i < MAX_SEED_PAGES; i++) {
+        const { data } = await api.getLog({ cursor: cursor || undefined })
+        const next = data.cursor ?? cursor
+        if (data.logs.length === 0 || next === cursor) return next
+        cursor = next
+      }
+      return cursor
+    })
+  }
+
+  async pollLog(cursor?: string): Promise<{ events: ChatEvent[]; cursor: string; more: boolean }> {
     const { api, did } = this.chat()
     return this.wrap('poll_failed', async () => {
       const log = await api.getLog({ cursor: cursor || undefined })
@@ -131,12 +182,18 @@ export class BskyChat implements Chat {
           events.push({ kind: 'message', convoId, senderDid, messageId: message.id, text: message.text, sentAt: new Date(message.sentAt) })
         }
       }
-      // Requests stay listed until accepted, so a pending request re-surfaces as `begin` on every poll.
-      const reqs = await api.listConvoRequests({})
-      for (const r of reqs.data.requests) {
-        if (r.$type === 'chat.bsky.convo.defs#convoView') begin((r as { id: string }).id)
+      // Requests stay listed until accepted: level-triggered (see Chat doc).
+      let reqCursor: string | undefined
+      for (let page = 0; page < MAX_REQUEST_PAGES; page++) {
+        const reqs = await api.listConvoRequests({ cursor: reqCursor })
+        for (const r of reqs.data.requests) {
+          if (r.$type === 'chat.bsky.convo.defs#convoView') begin((r as { id: string }).id)
+        }
+        if (!reqs.data.cursor || reqs.data.requests.length === 0 || reqs.data.cursor === reqCursor) break
+        reqCursor = reqs.data.cursor
       }
-      return { events, cursor: log.data.cursor ?? cursor ?? '' }
+      const next = log.data.cursor ?? cursor ?? ''
+      return { events, cursor: next, more: log.data.logs.length > 0 && next !== (cursor ?? '') }
     })
   }
 
@@ -184,11 +241,23 @@ export class FakeChat implements Chat {
   setProfile(did: string, p: { createdAt: Date; postsCount: number }): void { this.profiles.set(did, p) }
   failNextSend(): void { this.failSend = true }
 
-  async pollLog(): Promise<{ events: ChatEvent[]; cursor: string }> {
+  /** Scripted cursor returned by seedCursor. */
+  seedValue = 'seed'
+  seeded = 0
+  async seedCursor(): Promise<string> {
+    this.seeded++
+    this.queue = []
+    return this.seedValue
+  }
+  /** Script `more` for the next pollLog (default false). */
+  nextMore = false
+  async pollLog(): Promise<{ events: ChatEvent[]; cursor: string; more: boolean }> {
     const events = this.queue
     this.queue = []
     if (events.length > 0) this.polls++
-    return { events, cursor: String(this.polls) }
+    const more = this.nextMore
+    this.nextMore = false
+    return { events, cursor: String(this.polls), more }
   }
   async accept(convoId: string): Promise<void> { this.accepted.push(convoId) }
   async send(convoId: string, text: string): Promise<void> {

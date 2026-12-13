@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { BskyChat, ChatError, FakeChat, splitGraphemes } from '../src/chat.js'
+import { BskyChat, ChatError, FakeChat, MAX_REQUEST_PAGES, splitGraphemes } from '../src/chat.js'
 
 const count = (s: string) => [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(s)].length
 const BOT = 'did:plc:bot'
@@ -7,9 +7,8 @@ const BOT = 'did:plc:bot'
 describe('splitGraphemes', () => {
   it('splits 2500 graphemes with emoji into <=1000 parts that rejoin exactly', () => {
     const family = '👨‍👩‍👧‍👦'
-    const text = ('word '.repeat(10) + family + ' ').repeat(2500 / 52 + 1).slice(0, 4000)
-    const full = [...text].length > 0 ? text : ''
-    expect(count(full)).toBeGreaterThan(2400)
+    const full = ('word '.repeat(10) + family + ' ').repeat(49) // 52 graphemes x 49 = 2548
+    expect(count(full)).toBe(2548)
     const parts = splitGraphemes(full, 1000)
     expect(parts.length).toBeGreaterThan(2)
     for (const p of parts) expect(count(p)).toBeLessThanOrEqual(1000)
@@ -18,8 +17,23 @@ describe('splitGraphemes', () => {
   it('hard-splits an unbroken run without cutting emoji clusters', () => {
     const text = '👨‍👩‍👧‍👦'.repeat(2500)
     const parts = splitGraphemes(text, 1000)
-    expect(parts.map(count)).toEqual([1000, 1000, 500])
+    // 25 UTF-8 bytes per cluster: the 10000-byte cap bites before 1000 graphemes
+    expect(parts.map(count)).toEqual([400, 400, 400, 400, 400, 400, 100])
+    for (const p of parts) expect(Buffer.byteLength(p)).toBeLessThanOrEqual(10_000)
     expect(parts.join('')).toBe(text)
+  })
+  it('caps parts at 10000 UTF-8 bytes even when under the grapheme limit', () => {
+    const text = '😀'.repeat(900) // 3600 bytes; fine
+    expect(splitGraphemes(text)).toEqual([text])
+    const big = '👨‍👩‍👧‍👦 '.repeat(500)
+    const parts = splitGraphemes(big)
+    for (const p of parts) expect(Buffer.byteLength(p)).toBeLessThanOrEqual(10_000)
+    expect(parts.join('')).toBe(big)
+  })
+  it('treats CRLF blank lines as paragraph boundaries', () => {
+    const a = 'a'.repeat(600) + 'x'
+    const b = 'b'.repeat(600) + 'y'
+    expect(splitGraphemes(`${a}\r\n\r\n${b}`, 1000)).toEqual([`${a}\r\n\r\n`, b])
   })
   it('prefers paragraph then sentence boundaries', () => {
     const a = 'a'.repeat(600) + '.'
@@ -90,13 +104,65 @@ describe('BskyChat', () => {
       'chat.bsky.convo.listConvoRequests': () => ({ requests: [{ $type: 'chat.bsky.convo.defs#convoView', id: 'c7', rev: 'r', members: [], muted: false, unreadCount: 1 }] }),
     })
     await chat.login()
-    const { events, cursor } = await chat.pollLog('c1')
+    const { events, cursor, more } = await chat.pollLog('c1')
     expect(cursor).toBe('c2')
     expect(events).toEqual([
       { kind: 'message', convoId: 'c1', senderDid: 'did:plc:alice', messageId: 'm1', text: 'hello', sentAt: new Date('2026-12-01T00:00:00.000Z') },
       { kind: 'begin', convoId: 'c9' },
       { kind: 'begin', convoId: 'c7' },
     ])
+    expect(more).toBe(true)
+  })
+
+  it('seedCursor pages getLog to the end, discarding events; pollLog reports more', async () => {
+    const asked: (string | null)[] = []
+    const pages: Record<string, { cursor: string; logs: unknown[] }> = {
+      '': { cursor: 'p1', logs: [msg('m1', 'did:plc:alice', 'old')] },
+      p1: { cursor: 'p2', logs: [msg('m2', 'did:plc:alice', 'older')] },
+      p2: { cursor: 'p2', logs: [] },
+    }
+    const { chat } = setup({
+      'chat.bsky.convo.getLog': ({ url }) => {
+        const c = url.searchParams.get('cursor')
+        asked.push(c)
+        return pages[c ?? '']
+      },
+      'chat.bsky.convo.listConvoRequests': () => ({ requests: [] }),
+    })
+    await chat.login()
+    expect(await chat.seedCursor()).toBe('p2')
+    expect(asked).toEqual([null, 'p1', 'p2'])
+    const r = await chat.pollLog('p2')
+    expect(r).toEqual({ events: [], cursor: 'p2', more: false })
+    expect((await chat.pollLog('')).more).toBe(true)
+  })
+
+  it('paginates listConvoRequests (two pages), deduping and capping pages', async () => {
+    const view = (id: string) => ({ $type: 'chat.bsky.convo.defs#convoView', id, rev: 'r', members: [], muted: false, unreadCount: 1 })
+    const asked: (string | null)[] = []
+    const { chat } = setup({
+      'chat.bsky.convo.getLog': () => ({ logs: [], cursor: 'k' }),
+      'chat.bsky.convo.listConvoRequests': ({ url }) => {
+        const c = url.searchParams.get('cursor')
+        asked.push(c)
+        return c === null ? { cursor: 'n1', requests: [view('a'), view('b')] } : { cursor: 'n1', requests: [view('b'), view('c')] }
+      },
+    })
+    await chat.login()
+    const { events } = await chat.pollLog('k')
+    expect(events).toEqual([{ kind: 'begin', convoId: 'a' }, { kind: 'begin', convoId: 'b' }, { kind: 'begin', convoId: 'c' }])
+    expect(asked).toEqual([null, 'n1'])
+
+    // endless pagination stops at MAX_REQUEST_PAGES
+    asked.length = 0
+    let n = 0
+    const { chat: c2 } = setup({
+      'chat.bsky.convo.getLog': () => ({ logs: [], cursor: 'k' }),
+      'chat.bsky.convo.listConvoRequests': ({ url }) => { asked.push(url.searchParams.get('cursor')); return { cursor: `n${++n}`, requests: [view(`r${n}`)] } },
+    })
+    await c2.login()
+    await c2.pollLog('k')
+    expect(asked.length).toBe(MAX_REQUEST_PAGES)
   })
 
   it('splits long sends in order and calls accept/leave', async () => {
@@ -153,7 +219,11 @@ describe('FakeChat', () => {
     expect(f.accepted).toEqual(['c'])
     expect(f.left).toEqual(['c'])
     f.queueEvents([{ kind: 'begin', convoId: 'c' }])
-    expect(await f.pollLog()).toEqual({ events: [{ kind: 'begin', convoId: 'c' }], cursor: '1' })
+    expect(await f.pollLog()).toEqual({ events: [{ kind: 'begin', convoId: 'c' }], cursor: '1', more: false })
+    f.queueEvents([{ kind: 'begin', convoId: 'old' }])
+    f.seedValue = 'S'
+    expect(await f.seedCursor()).toBe('S')
+    expect((await f.pollLog()).events).toEqual([])
     expect((await f.pollLog()).events).toEqual([])
     f.setProfile('did:x', { createdAt: new Date(0), postsCount: 3 })
     expect(await f.profile('did:x')).toEqual({ createdAt: new Date(0), postsCount: 3 })

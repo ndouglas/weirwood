@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-13
 **Owner:** Nathan Douglas (@tenesm.us)
-**Status:** design, awaiting approval
+**Status:** approved by Nathan, 2026-12-13
 **Name:** "Weirwood" is a placeholder (Claude's call): in ASOIAF people say their secrets aloud to heart trees, and the tree keeps them. Rename freely.
 
 ## 1. Intent
@@ -171,13 +171,13 @@ Nathan therefore reads raw words only from tier 5 and 6 participants, and only a
 
 **Ops:** liveness/readiness on `/healthz`; metrics for active interviews, turns, tokens and API spend (Prometheus, so goldentooth's existing alerting covers it), so Nathan can watch cost without seeing content.
 
-**Budget and abuse safeguards (Claude's proposal; Nathan to confirm the figures).**
+**Budget and abuse safeguards** (budget figures set by Nathan; the other safeguards are Claude's calls, approved with the design).
 
 *Estimate,* from Claude Opus 5.5 list prices ($4 in / $20 out per MTok; cache reads $0.20; cache writes 1.25× at the 5-minute TTL, 2× at 1 hour). Assumptions: a 5k-token prompt prefix, a few hundred tokens of reply and thinking per turn, a 1-hour cache, and roughly one turn in five arriving after the cache expired. That gives about $0.02–0.06 a turn, so roughly $1–3 for a typical interview and $5–8 for one that runs for hours. Builder: replace this with measured `usage` from the dry run.
 
 - **Model:** Claude Opus 5.5 at medium effort. Downgrading is Nathan's call, not the builder's.
-- **Total budget:** $250 for the run. The service closes to new interviews at 85% and lets interviews already under way finish.
-- **Daily cap:** $60, because responses will bunch up around the announcement. Past it, new turns wait until the next day and the bot sends a polite "back tomorrow".
+- **Total budget:** $300 for the run (Nathan, 2026-12-13). The service closes to new interviews at 85% and lets interviews already under way finish.
+- **Daily cap:** $100 (Nathan, 2026-12-13); responses will bunch up around the announcement. Past it, new turns wait until the next day and the bot sends a polite "back tomorrow".
 - **Per-participant ceiling:** about $10 for a human and $4 for an agent. At 60% the interviewer is told, through a mid-conversation system message, to start wrapping up. At the ceiling, code moves the participant on to strike-that and consent. Nobody gets cut off without the consent step.
 - **Rate limits:** at most about 30 turns an hour per participant. Inbound text is already bounded by the DM length limit. Replies that arrive while a turn is in flight are batched into one turn.
 - **Concurrency:** at most about 20 interviews active at once. Others get a "you're in the queue" DM with their place in line and start when a slot frees. Launch day is when the queue matters most. A participant idle for 48 hours gives up their slot and resumes from where they left off when one frees.

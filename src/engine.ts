@@ -1,0 +1,269 @@
+// The interview state machine. Code, never the model, decides section transitions and the path to
+// consent: the model's sidecar can only ask to finish the current section, which advances exactly
+// one step along SECTION_ORDER and never past strike. Only the strike flow reaches awaiting_consent.
+//
+// handle()/begin() compute (one model call, no writes); apply() writes everything in one
+// transaction (R4). The one exception is the strike confirmation: Transcript.redact runs VACUUM,
+// which can't run in a transaction, so it runs in handle() on "yes". It is idempotent: a retry
+// finds the quotes gone and rejects them.
+
+import type Database from 'better-sqlite3'
+import { costUsd, type Budget } from './budget.js'
+import type { Keyring } from './crypto.js'
+import { validateCaptured } from './engine/fields.js'
+import { EngineState, type Span } from './engine/state.js'
+import { excerptMessages, splitForDm } from './engine/text.js'
+import { COPY } from './guide/copy.js'
+import { CARDS, deal } from './guide/deck.js'
+import { SECTION_ORDER, sectionBrief, STIMULUS_PARAGRAPH } from './guide/guide.js'
+import type { InterviewModel } from './model.js'
+import { Outbox, type Outbound } from './store/outbox.js'
+import type { Participant, Participants } from './store/participants.js'
+import type { Role, Transcript, Turn } from './store/transcript.js'
+import type { CapturedFields, Section } from './types.js'
+
+export type { Outbound }
+
+export type NewTurn = { role: Role; text: string; section: Section }
+
+/**
+ * What one inbound message (or begin) does. R4's shape, plus:
+ * - `now`: the time used throughout (turn timestamps, spend day, processed_at);
+ * - `stopAt`: set (a time) or clear (null) the pending "stop" confirmation;
+ * - `pendingStrike`: set or clear the strike spans awaiting "yes".
+ * Turns not yet stored are referred to by provisional ids: turns[i] is -(i + 1). The model sees those
+ * ids in strike (R13 labels), so a span may cut the very message that describes the cut; apply()
+ * maps them to real ids.
+ */
+export type Effects = {
+  now: number
+  turns: NewTurn[]
+  section?: Section
+  fields?: Partial<CapturedFields>
+  dealt?: string[]
+  spendUsd?: number
+  outbound: Outbound[]
+  deferred?: boolean
+  discard?: boolean
+  stopAt?: number | null
+  pendingStrike?: Span[] | null
+}
+
+export type EngineDeps = {
+  db: Database.Database
+  participants: Participants
+  transcript: Transcript
+  budget: Budget
+  model: InterviewModel
+  keys: Keyring
+  /** config.publishedAt: "change" works until then (null: not yet published). */
+  publishedAt: Date | null
+  rng?: () => number
+}
+
+const STOP_WINDOW_MS = 10 * 60 * 1000
+const PRE_STRIKE = SECTION_ORDER.slice(0, SECTION_ORDER.indexOf('strike'))
+
+const say = (text: string): Outbound[] => splitForDm(text).map((t) => ({ text: t }))
+
+export class Engine {
+  private readonly state: EngineState
+  private readonly outbox: Outbox
+  private readonly rng: () => number
+
+  constructor(private readonly d: EngineDeps) {
+    this.state = new EngineState(d.db, d.participants, d.keys)
+    this.outbox = new Outbox(d.db, d.participants, d.keys)
+    this.rng = d.rng ?? Math.random
+  }
+
+  /** The first model turn after intake. A no-op once the interview has started. */
+  async begin(pid: string, now: number): Promise<Effects> {
+    const p = this.d.participants.get(pid)
+    const none: Effects = { now, turns: [], outbound: [] }
+    if ((p.section !== 'awaiting_intake' && p.section !== 'warmup') || this.d.transcript.all(pid).length > 0) return none
+    if (!this.d.budget.status(now).dailyOpen) return { ...none, deferred: true, outbound: [{ text: COPY.backTomorrow }] }
+    const turns: NewTurn[] = [{ role: 'system', text: this.brief('warmup', p), section: 'warmup' }]
+    const r = await this.call([], turns, 'warmup', now)
+    turns.push({ role: 'interviewer', text: r.reply, section: 'warmup' })
+    return { now, turns, section: 'warmup', fields: validateCaptured(r.captured, p.dealt), spendUsd: r.spendUsd, outbound: say(r.reply) }
+  }
+
+  async handle(pid: string, text: string, now: number): Promise<Effects> {
+    const p = this.d.participants.get(pid)
+    const cmd = text.trim().toLowerCase()
+    const stopAt = this.state.stopAt(pid)
+    if (cmd === 'stop') {
+      if (stopAt !== null && now - stopAt <= STOP_WINDOW_MS) return { now, turns: [], outbound: [{ text: COPY.stopDone }], discard: true }
+      return { now, turns: [], outbound: [{ text: COPY.stopConfirm }], stopAt: now }
+    }
+    const e = await this.route(p, text, cmd, now)
+    return stopAt !== null ? { ...e, stopAt: null } : e
+  }
+
+  private async route(p: Participant, text: string, cmd: string, now: number): Promise<Effects> {
+    const reply = (o: Outbound): Effects => ({ now, turns: [], outbound: [o] })
+    switch (p.section) {
+      case 'awaiting_intake':
+        return reply({ link: 'intake' })
+      case 'awaiting_consent':
+        return reply({ link: 'consent' })
+      case 'done':
+        if (cmd !== 'change') return reply({ text: COPY.doneHelp })
+        return this.d.publishedAt === null || now < this.d.publishedAt.getTime() ? reply({ link: 'consent' }) : reply({ text: COPY.changeAfterPublish })
+    }
+    if (cmd === 'pause') return reply({ text: COPY.pauseAck })
+    if (cmd === 'link') return reply({ text: COPY.noLinkNow })
+    if (p.section === 'strike') return this.strike(p, text, cmd, now)
+    return this.interview(p, text, cmd === 'skip', now)
+  }
+
+  private async interview(p: Participant, text: string, skip: boolean, now: number): Promise<Effects> {
+    const s = p.section
+    const history = this.d.transcript.all(p.id)
+    const turns: NewTurn[] = [{ role: 'participant', text, section: s }]
+    const bud = this.d.budget.participant(p.id, p.isAgent)
+    if (bud.atCeiling) {
+      turns.push({ role: 'interviewer', text: COPY.strikePrompt, section: 'strike' })
+      return { now, turns, section: 'strike', outbound: say(COPY.strikePrompt) }
+    }
+    if (!this.d.budget.status(now).dailyOpen) return this.deferred(now)
+    if (this.briefDue(history, s)) turns.push({ role: 'system', text: this.brief(s, p), section: s })
+    if (bud.shouldWrapUp && !history.some((t) => t.role === 'system' && t.text === COPY.wrapUp)) turns.push({ role: 'system', text: COPY.wrapUp, section: s })
+    if (skip) turns.push({ role: 'system', text: COPY.skipNote, section: s })
+
+    const r = await this.call(history, turns, s, now)
+    turns.push({ role: 'interviewer', text: r.reply, section: s })
+    // skipAck goes out first but isn't stored: between the participant turn and the skip note it would break R15.
+    const outbound: Outbound[] = [...(skip ? [{ text: COPY.skipAck }] : []), ...say(r.reply)]
+    const e: Effects = { now, turns, outbound, spendUsd: r.spendUsd, fields: validateCaptured(r.captured, p.dealt) }
+    if (!r.sectionDone) return e
+
+    const next = PRE_STRIKE.includes(s) ? SECTION_ORDER[SECTION_ORDER.indexOf(s) + 1]! : s
+    if (next === s) return e
+    e.section = next
+    const sendCopy = (t: string) => {
+      turns.push({ role: 'interviewer', text: t, section: next })
+      outbound.push(...say(t))
+    }
+    if (next === 'stimulus') sendCopy(STIMULUS_PARAGRAPH)
+    if (next === 'edgy') {
+      if (p.dealt.length === 0) e.dealt = deal(this.d.participants.dealtCounts(), this.rng).map((c) => c.id)
+      sendCopy(COPY.edgyReminder)
+    }
+    if (next === 'strike') sendCopy(COPY.strikePrompt)
+    return e
+  }
+
+  private async strike(p: Participant, text: string, cmd: string, now: number): Promise<Effects> {
+    const pending = this.state.strike(p.id)
+    const pair = (t: string): NewTurn[] => [
+      { role: 'participant', text, section: 'strike' },
+      { role: 'interviewer', text: t, section: 'strike' },
+    ]
+    if (pending && cmd === 'yes') {
+      // Sent DMs may quote the struck words (the excerpts did); drop them so redact's VACUUM scrubs them too.
+      this.outbox.deleteSent(p.id)
+      this.d.transcript.redact(p.id, pending)
+      return { now, turns: pair(COPY.strikeDone), outbound: say(COPY.strikeDone), pendingStrike: null }
+    }
+    if (pending && cmd === 'no') return { now, turns: pair(COPY.strikeAgain), outbound: say(COPY.strikeAgain), pendingStrike: null }
+    if (cmd === 'nothing' || cmd === 'done' || (!pending && cmd === 'no')) {
+      return { now, turns: [], section: 'awaiting_consent', outbound: [{ link: 'consent' }], pendingStrike: null }
+    }
+
+    if (!this.d.budget.status(now).dailyOpen) return this.deferred(now)
+    const history = this.d.transcript.all(p.id)
+    const turns: NewTurn[] = [{ role: 'participant', text, section: 'strike' }]
+    if (this.briefDue(history, 'strike')) turns.push({ role: 'system', text: this.brief('strike', p), section: 'strike' })
+    const r = await this.call(history, turns, 'strike', now)
+    turns.push({ role: 'interviewer', text: r.reply, section: 'strike' })
+    const spans = validSpans(r.strikeSpans, [...history, ...provisional(turns, now)])
+    if (spans.length === 0) return { now, turns, outbound: say(r.reply), spendUsd: r.spendUsd, pendingStrike: null }
+    const outbound = [...say(r.reply), ...excerptMessages(spans.map((x) => x.quote)).map((t) => ({ text: t }))]
+    // The excerpts are sent but not stored as turns: redaction applies only to participant turns (R3).
+    return { now, turns, outbound, spendUsd: r.spendUsd, pendingStrike: spans }
+  }
+
+  private deferred(now: number): Effects {
+    return { now, turns: [], outbound: [{ text: COPY.backTomorrow }], deferred: true }
+  }
+
+  /** A section's brief is due until a system turn for that section exists; it's always the first one. */
+  private briefDue(history: Turn[], s: Section): boolean {
+    return !history.some((t) => t.role === 'system' && t.section === s)
+  }
+
+  private brief(s: Section, p: Participant): string {
+    return sectionBrief(s, { isAgent: p.isAgent, dealt: CARDS.filter((c) => p.dealt.includes(c.id)) })
+  }
+
+  private async call(history: Turn[], turns: NewTurn[], section: Section, now: number) {
+    const res = await this.d.model.turn({ history: [...history, ...provisional(turns, now)], section })
+    const sc: Record<string, unknown> = typeof res.sidecar === 'object' && res.sidecar !== null ? (res.sidecar as Record<string, unknown>) : {}
+    return {
+      reply: typeof res.reply === 'string' && res.reply.trim() ? res.reply : COPY.modelGlitch,
+      sectionDone: sc.sectionDone === true,
+      captured: sc.captured,
+      strikeSpans: sc.strikeSpans,
+      spendUsd: res.usage ? costUsd(res.usage) : 0,
+    }
+  }
+
+  apply(pid: string, e: Effects, inboundIds: number[]): void {
+    const { db, participants, transcript, budget } = this.d
+    db.transaction(() => {
+      if (e.discard) {
+        // The loop sends e.outbound directly and then Loop.discard (R5); outbox rows would cascade away.
+        this.state.clear(pid)
+        return
+      }
+      const dek = participants.dataKey(pid)
+      if (e.deferred) {
+        const day = budget.day(e.now)
+        if (this.state.backTomorrowDay(pid) !== day) {
+          for (const o of e.outbound) this.outbox.enqueue(pid, o, e.now, dek)
+          this.state.setBackTomorrowDay(pid, day)
+        }
+        return
+      }
+      const ids = new Map<number, number>()
+      e.turns.forEach((t, i) => ids.set(-(i + 1), transcript.append(pid, t.role, t.text, t.section, e.now)))
+      if (e.section) participants.setSection(pid, e.section)
+      if (e.fields && Object.keys(e.fields).length) participants.setFields(pid, e.fields)
+      if (e.dealt) participants.setDealt(pid, e.dealt)
+      if (e.spendUsd) budget.record(pid, e.spendUsd, e.now)
+      if (e.stopAt !== undefined) this.state.setStopAt(pid, e.stopAt)
+      if (e.pendingStrike !== undefined) {
+        this.state.setStrike(pid, e.pendingStrike && e.pendingStrike.map((s) => ({ ...s, turnId: s.turnId < 0 ? ids.get(s.turnId)! : s.turnId })))
+      }
+      participants.touch(pid, e.now)
+      // The transcript now holds the canonical copy; empty the inbound copy so redaction can reach every copy.
+      const mark = db.prepare('UPDATE inbound SET processed_at = ?, sealed = zeroblob(0) WHERE id = ? AND participant_id = ?')
+      for (const id of inboundIds) mark.run(e.now, id, pid)
+      for (const o of e.outbound) this.outbox.enqueue(pid, o, e.now, dek)
+    })()
+  }
+}
+
+/** Unsaved turns as the model sees them, with provisional ids -(i + 1). */
+function provisional(turns: NewTurn[], now: number): Turn[] {
+  return turns.map((t, i) => ({ id: -(i + 1), ...t, at: now }))
+}
+
+/** Spans that quote a participant turn verbatim, deduplicated; anything else is dropped. */
+function validSpans(raw: unknown, history: Turn[]): Span[] {
+  if (!Array.isArray(raw)) return []
+  const byId = new Map(history.filter((t) => t.role === 'participant').map((t) => [t.id, t.text]))
+  const seen = new Set<string>()
+  const out: Span[] = []
+  for (const s of raw as { turnId?: unknown; quote?: unknown }[]) {
+    if (!s || typeof s.turnId !== 'number' || typeof s.quote !== 'string' || !s.quote.trim() || s.quote === '[struck]') continue
+    const t = byId.get(s.turnId)
+    const k = JSON.stringify([s.turnId, s.quote])
+    if (t === undefined || !t.includes(s.quote) || seen.has(k)) continue
+    seen.add(k)
+    out.push({ turnId: s.turnId, quote: s.quote })
+  }
+  return out
+}

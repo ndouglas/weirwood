@@ -81,7 +81,7 @@ describe('AnthropicModel', () => {
 
   it('drops out-of-range captured values', async () => {
     const bad = JSON.stringify({ reply: 'r', sectionDone: false, strikeSpans: [], captured: {
-      pDoom: 15, pFoom: 'declined', pZoo: -1, stimulusWonderYikes: 9, wrongAbout: 'zoo',
+      pDoom: 150, pFoom: 'declined', pZoo: -1, stimulusWonderYikes: 9, wrongAbout: 'zoo',
       cardRatings: [{ cardId: 'a', rating: 8 }, { cardId: 'b', rating: 3 }, { cardId: 'c', rating: 2.5 }] } })
     const { f } = fakeFetch(() => ({ text: bad }))
     const r = await new AnthropicModel({ apiKey: 'k', fetch: f }).turn({ history: [T(1, 'participant', 'hi')], section: 'open' })

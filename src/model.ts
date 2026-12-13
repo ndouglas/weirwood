@@ -106,7 +106,8 @@ export function buildMessages(req: TurnRequest): { messages: Msg[]; systemTail: 
 
 const empty = (): Sidecar => ({ sectionDone: false, captured: {} })
 
-const isProb = (v: unknown): v is number | 'declined' => v === 'declined' || (typeof v === 'number' && v >= 0 && v <= 1)
+// Percentages (up to 100) pass through: the engine converts them (src/engine/fields.ts).
+const isProb = (v: unknown): v is number | 'declined' => v === 'declined' || (typeof v === 'number' && v >= 0 && v <= 100)
 const isLikert = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 7
 
 function parseSidecar(raw: unknown): { reply: string; sidecar: Sidecar } | null {

@@ -113,6 +113,19 @@ export class Participants {
       .run(this.keys.seal(this.dataKey(id), JSON.stringify(next), `${id}:fields`), id)
   }
 
+  setDealt(id: string, cardIds: string[]): void {
+    this.db.prepare('UPDATE participants SET dealt_json = ? WHERE id = ?').run(JSON.stringify(cardIds), id)
+  }
+
+  /** Times each card has been dealt, across everyone (for even exposure). */
+  dealtCounts(): Record<string, number> {
+    const counts: Record<string, number> = {}
+    for (const r of this.db.prepare('SELECT dealt_json FROM participants').all() as { dealt_json: string }[]) {
+      for (const c of JSON.parse(r.dealt_json) as string[]) counts[c] = (counts[c] ?? 0) + 1
+    }
+    return counts
+  }
+
   fields(id: string): CapturedFields {
     const r = this.db.prepare('SELECT fields_sealed FROM participants WHERE id = ?').get(id) as { fields_sealed: Buffer | null } | undefined
     if (!r) throw new Error('no such participant')

@@ -118,6 +118,23 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
   skipNote:
     '[Note from the study software] The participant typed "skip". Drop the current question without comment and ask the next one. If the skipped question asked for p(doom), p(foom), p(zoo) or which they\'d most like to be wrong about, record "declined" for it. If that leaves this section\'s ground covered, set sectionDone.',
 
+  /** Heads the strike excerpts; each excerpt follows on its own, in quotation marks. */
+  strikeShow: "Here's exactly what I'd cut, word for word (long passages are shortened here with …):",
+
+  strikeConfirm: 'Reply "yes" to cut these for good, or "no" to leave them as they are.',
+
+  strikeDone:
+    'Cut, for good. Anything else you\'d like removed? Describe it the same way, or say "nothing" if that\'s everything.',
+
+  strikeAgain:
+    'Okay, nothing has been cut. Tell me again what you\'d like removed, in other words if you can, or say "nothing" if there\'s nothing.',
+
+  noLinkNow:
+    "There's no link to send right now: we're mid-interview. The next link, where you choose what may be used, comes at the end.",
+
+  doneHelp:
+    'You\'re all set: your choice is saved. DM "change" to change it, or "stop" to delete everything from Nathan\'s server.',
+
   /** Sent in place of a reply when the model declines to answer (stop_reason "refusal"). */
   modelRefusal:
     "Sorry, I couldn't put together a reply to that one. Could you say it a different way, or we can move on to something else?",

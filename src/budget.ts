@@ -50,7 +50,8 @@ export class Budget {
     this.fmt = new Intl.DateTimeFormat('en-CA', { timeZone: this.cfg.timezone, year: 'numeric', month: '2-digit', day: '2-digit' })
   }
 
-  private day(now: number): string {
+  /** The budget's local day (YYYY-MM-DD) for `now`. */
+  day(now: number): string {
     return this.fmt.format(new Date(now))
   }
 

@@ -8,6 +8,7 @@ export function openDb(path: string): Database.Database {
   db.pragma('journal_mode = WAL')
   db.pragma('secure_delete = ON')
   db.pragma('foreign_keys = ON')
+  db.pragma('temp_store = MEMORY')
   db.exec(SCHEMA)
   return db
 }

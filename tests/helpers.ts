@@ -22,9 +22,19 @@ export function testKeyring(fill = 7): Keyring {
 }
 
 import type Database from 'better-sqlite3'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { openDb } from '../src/db/index.js'
 
 /** A fresh in-memory database with the full schema. */
 export function tempDb(): Database.Database {
   return openDb(':memory:')
+}
+
+/** A file-backed database in a fresh temp dir (WAL, real files). Caller may rm `dir`. */
+export function tempDbFile(): { db: Database.Database; path: string; dir: string } {
+  const dir = mkdtempSync(join(tmpdir(), 'weirwood-'))
+  const path = join(dir, 't.db')
+  return { db: openDb(path), path, dir }
 }

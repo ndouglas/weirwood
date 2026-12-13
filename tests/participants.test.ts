@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { AlreadyParticipating, Participants, pidTag } from '../src/store/participants.js'
-import { testKeyring, tempDb } from './helpers.js'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { testKeyring, tempDb, tempDbFile } from './helpers.js'
 
 const DID = 'did:plc:canarydid123'
 const CONVO = 'convo-canary-456'
@@ -46,10 +47,15 @@ describe('Participants', () => {
     const a = p.create(DID, CONVO, 1000)
     db.prepare("INSERT INTO turns (participant_id, role, section, sealed, at) VALUES (?, 'user', 'warmup', x'00', 1)").run(a.id)
     db.prepare("INSERT INTO tokens (hash, participant_id, kind, expires_at) VALUES ('h', ?, 'consent', 9)").run(a.id)
+    db.prepare("INSERT INTO inbound (participant_id, message_id, sealed, received_at) VALUES (?, 'm1', x'00', 1)").run(a.id)
+    db.prepare("INSERT INTO outbox (participant_id, sealed, created_at) VALUES (?, x'00', 1)").run(a.id)
+    db.prepare("INSERT INTO derived (participant_id, sealed) VALUES (?, x'00')").run(a.id)
     p.discard(a.id)
     expect(p.byDid(DID)).toBeNull()
     expect((db.prepare('SELECT COUNT(*) AS n FROM turns WHERE participant_id = ?').get(a.id) as { n: number }).n).toBe(0)
-    expect((db.prepare('SELECT COUNT(*) AS n FROM tokens').get() as { n: number }).n).toBe(0)
+    for (const t of ['tokens', 'inbound', 'outbox', 'derived']) {
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n).toBe(0)
+    }
     expect(() => p.create(DID, CONVO, 3000)).not.toThrow()
   })
 
@@ -90,5 +96,36 @@ describe('Participants', () => {
 
   it('pidTag is a short prefix of the id', () => {
     expect(pidTag('0123456789abcdef0123456789abcdef')).toBe('01234567')
+  })
+
+  it('opens file databases with the privacy pragmas', () => {
+    const { db, dir } = tempDbFile()
+    try {
+      expect(db.pragma('journal_mode', { simple: true })).toBe('wal')
+      expect(db.pragma('secure_delete', { simple: true })).toBe(1)
+      expect(db.pragma('foreign_keys', { simple: true })).toBe(1)
+      expect(db.pragma('temp_store', { simple: true })).toBe(2)
+    } finally {
+      db.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('discard leaves no trace of deleted data in the db or -wal file', () => {
+    const { db, path, dir } = tempDbFile()
+    try {
+      const p = new Participants(db, testKeyring())
+      const a = p.create(DID, CONVO, 1000)
+      const marker = Buffer.from('MARKER-0123456789-ABCDEFGHIJ')
+      db.prepare("INSERT INTO turns (participant_id, role, section, sealed, at) VALUES (?, 'user', 'warmup', ?, 1)").run(a.id, marker)
+      db.pragma('wal_checkpoint(TRUNCATE)')
+      expect(readFileSync(path).includes(marker)).toBe(true)
+      p.discard(a.id)
+      expect(readFileSync(path).includes(marker)).toBe(false)
+      if (existsSync(path + '-wal')) expect(readFileSync(path + '-wal').includes(marker)).toBe(false)
+    } finally {
+      db.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

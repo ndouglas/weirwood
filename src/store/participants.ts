@@ -168,9 +168,15 @@ export class Participants {
     return (this.db.prepare(sql).all(...args) as Row[]).map(toParticipant)
   }
 
-  /** Delete the participant and everything dependent (ON DELETE CASCADE), then VACUUM. */
+  /**
+   * Delete the participant and everything dependent (ON DELETE CASCADE), then VACUUM and
+   * checkpoint-truncate the WAL so no deleted page survives in the db or -wal file.
+   * Must not be called inside a transaction (VACUUM cannot run in one).
+   */
   discard(id: string): void {
     this.db.prepare('DELETE FROM participants WHERE id = ?').run(id)
     this.db.exec('VACUUM')
+    const r = this.db.pragma('wal_checkpoint(TRUNCATE)') as { busy: number }[]
+    if (r[0]?.busy) throw new Error('wal checkpoint busy after discard')
   }
 }

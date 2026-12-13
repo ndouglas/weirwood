@@ -29,7 +29,7 @@ function setup() {
     return { pid: p.id, a, b }
   }
   const run = (model: FakeAnalysisModel, extra: Partial<Parameters<typeof runSealedAnalysis>[0]> = {}) =>
-    runSealedAnalysis({ participants, transcript, derived, model, budget, now: () => 1_000_000, ...extra })
+    runSealedAnalysis({ db, graceEnds: 0, participants, transcript, derived, model, budget, now: () => 1_000_000, ...extra })
   return { db, participants, transcript, derived, budget, add, run }
 }
 
@@ -58,7 +58,7 @@ describe('runSealedAnalysis', () => {
     const m = new FakeAnalysisModel(() => okDerived())
     expect((await s.run(m)).processed).toBe(1)
     expect(m.calls).toHaveLength(0)
-    expect(s.derived.get(pid)).toEqual({ themes: [], wonderYikes: 'neither', consciousness: '', paraphrases: [], quoteCandidates: [] })
+    expect(s.derived.get(pid)).toEqual({ coded: false, themes: [], wonderYikes: 'unclear', consciousness: '', paraphrases: [], quoteCandidates: [] })
   })
 
   it('drops quotes not verbatim in a participant turn and quotes from interviewer turns', async () => {
@@ -97,6 +97,7 @@ describe('runSealedAnalysis', () => {
     const p = s.add('paraphrase')
     const q = s.add('quotes')
     const t = s.add('transcript')
+    const i = s.add('idgaf')
     const raw = (b: number) => okDerived({ quoteCandidates: [{ turnId: b, quote: 'I feel wonder about it.' }], anonymizedTranscript: 'P: hi' })
     const m = new FakeAnalysisModel((turns) => raw(turns.find((x) => x.role === 'participant')!.id))
     await s.run(m)
@@ -105,14 +106,22 @@ describe('runSealedAnalysis', () => {
     expect(s.derived.get(q.pid)!.quoteCandidates).toHaveLength(1)
     expect(s.derived.get(q.pid)).not.toHaveProperty('anonymizedTranscript')
     expect(s.derived.get(t.pid)!.anonymizedTranscript).toBe('P: hi')
+    expect(s.derived.get(i.pid)!.anonymizedTranscript).toBe('P: hi')
+    expect(s.derived.get(i.pid)!.quoteCandidates).toHaveLength(1)
   })
 
-  it('caps quotes at 5 and 280 chars', () => {
+  it('caps quotes at 5, 280 graphemes max and 20 min; caps themes and paraphrases', () => {
     const long = 'x'.repeat(281)
-    const turns = [{ id: 1, role: 'participant' as const, text: `${long} ` + 'abcdefg '.repeat(10), section: 'open' as const, at: 1 }]
-    const quotes = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((quote) => ({ turnId: 1, quote }))
-    const d = shapeDerived({ themes: [], wonderYikes: 'yikes', consciousness: '', paraphrases: [], quoteCandidates: [{ turnId: 1, quote: long }, ...quotes] }, 'quotes', turns) as Derived
-    expect(d.quoteCandidates.map((q) => q.quote)).toEqual(['a', 'b', 'c', 'd', 'e'])
+    const emoji = '👍'.repeat(280) // 280 graphemes, far more UTF-16 units
+    const words = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf'].map((w) => `${w} `.repeat(5).trim())
+    const text = [long, emoji, 'short one', ...words].join('\n')
+    const turns = [{ id: 1, role: 'participant' as const, text, section: 'open' as const, at: 1 }]
+    const cands = [long, emoji, 'short one', ...words].map((quote) => ({ turnId: 1, quote }))
+    const many = Array.from({ length: 12 }, (_, i) => `t${i}`)
+    const d = shapeDerived({ themes: many, wonderYikes: 'yikes', consciousness: '', paraphrases: many, quoteCandidates: cands }, 'quotes', turns) as Derived
+    expect(d.quoteCandidates.map((q) => q.quote)).toEqual([emoji, ...words.slice(0, 4)])
+    expect(d.themes).toHaveLength(8)
+    expect(d.paraphrases).toHaveLength(6)
   })
 
   it('rejects malformed output, and a transcript tier without a transcript', () => {
@@ -170,7 +179,7 @@ describe('runSealedAnalysis', () => {
     s.add('paraphrase')
     s.add('paraphrase')
     const owner = s.add('paraphrase').pid
-    s.budget.record(owner, 299, 1_000_000)
+    s.budget.record(owner, 299, 1_000_000 - 3 * 86_400_000)
     const m = new FakeAnalysisModel(() => okDerived())
     expect((await s.run(m)).processed).toBe(0)
     expect(m.calls).toHaveLength(0)
@@ -180,7 +189,7 @@ describe('runSealedAnalysis', () => {
     const s = setup()
     const a = s.add('paraphrase').pid
     s.add('paraphrase')
-    s.budget.record(a, 296, 1_000_000)
+    s.budget.record(a, 296, 1_000_000 - 3 * 86_400_000)
     const m = new FakeAnalysisModel(() => ({ ...(okDerived() as object), usage: { input_tokens: 0, output_tokens: 100_000, cache_read_input_tokens: 0 } }) as CodeResult)
     expect((await s.run(m)).processed).toBe(1)
     expect(m.calls).toHaveLength(1)
@@ -213,10 +222,73 @@ describe('runSealedAnalysis', () => {
     await s.run(new FakeAnalysisModel(() => okDerived({ themes: [CANARY] })))
     const row = s.db.prepare('SELECT sealed FROM derived WHERE participant_id = ?').get(pid) as { sealed: Buffer }
     expect(row.sealed.includes(Buffer.from(CANARY))).toBe(false)
-    s.db.prepare('UPDATE derived SET participant_id = participant_id').run()
     const other = s.add('paraphrase').pid
     s.db.prepare('INSERT INTO derived (participant_id, sealed) VALUES (?, ?)').run(other, row.sealed)
     expect(() => s.derived.get(other)).toThrow()
+  })
+})
+
+describe('runSealedAnalysis guards', () => {
+  it('does nothing before graceEnds', async () => {
+    const s = setup()
+    s.add('paraphrase')
+    s.add('numbers')
+    const m = new FakeAnalysisModel(() => okDerived())
+    expect((await s.run(m, { graceEnds: 2_000_000 })).processed).toBe(0)
+    expect(m.calls).toHaveLength(0)
+    expect((await s.run(m, { graceEnds: 1_000_000 })).processed).toBe(2)
+  })
+
+  it('stops when the daily cap is reached', async () => {
+    const s = setup()
+    const owner = s.add('paraphrase').pid
+    s.budget.record(owner, 100, 1_000_000)
+    const m = new FakeAnalysisModel(() => okDerived())
+    expect((await s.run(m)).processed).toBe(0)
+    expect(m.calls).toHaveLength(0)
+  })
+
+  it('gives up on a participant after 3 attempts, and counts a thrown call as spend', async () => {
+    const s = setup()
+    const { pid } = s.add('paraphrase')
+    const m = new FakeAnalysisModel(() => {
+      throw new Error('x')
+    })
+    const out = await captureAsync(async () => {
+      for (let i = 0; i < 5; i++) await s.run(m)
+    })
+    expect(m.calls).toHaveLength(3)
+    expect(out).toContain('"exhausted":1')
+    expect(s.budget.status(1_000_000).totalUsd).toBeGreaterThan(0)
+    expect(s.db.prepare('SELECT value FROM meta WHERE key = ?').get(`loop:analysis_attempts:${pid}`)).toBeDefined()
+    s.participants.discard(pid)
+    expect(s.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'loop:analysis_attempts:%'").get()).toBeUndefined()
+  })
+
+  it('rejects anonymized transcripts that leak or are malformed, counting an attempt', async () => {
+    const s = setup()
+    const { pid } = s.add('transcript')
+    const did = s.participants.did(pid)
+    for (const bad of ['P: see https://x.org', 'P: ping @alice.bsky.social', `P: ${did}`, 'P: did:plc:abc', 'no prefix here', 'P: ok\nstray']) {
+      const m = new FakeAnalysisModel(() => okDerived({ anonymizedTranscript: bad }))
+      s.db.prepare('DELETE FROM meta').run()
+      await s.run(m)
+      expect(s.derived.has(pid), bad).toBe(false)
+    }
+    s.db.prepare('DELETE FROM meta').run()
+    await s.run(new FakeAnalysisModel(() => okDerived({ anonymizedTranscript: 'P: hi\nI: hello' })))
+    expect(s.derived.has(pid)).toBe(true)
+  })
+
+  it('logs a skip for a stale result', async () => {
+    const s = setup()
+    const { pid } = s.add('paraphrase')
+    const m = new FakeAnalysisModel(() => {
+      s.participants.setTier(pid, 'quotes', false)
+      return okDerived()
+    })
+    const out = await captureAsync(() => s.run(m))
+    expect(out).toContain('analysis_skipped')
   })
 })
 
@@ -266,6 +338,13 @@ describe('AnthropicAnalysisModel', () => {
     expect((await new AnthropicAnalysisModel({ apiKey: 'k', fetch: fakeFetch('refusal', '').f }).code(turns, 'paraphrase')).status).toBe('refused')
     expect((await new AnthropicAnalysisModel({ apiKey: 'k', fetch: fakeFetch('max_tokens', '{').f }).code(turns, 'paraphrase')).status).toBe('truncated')
     expect((await new AnthropicAnalysisModel({ apiKey: 'k', fetch: fakeFetch('end_turn', 'nope').f }).code(turns, 'paraphrase')).status).toBe('unparseable')
+  })
+
+  it('escapes < in transcript lines', async () => {
+    const { f, bodies } = fakeFetch()
+    await new AnthropicAnalysisModel({ apiKey: 'k', fetch: f }).code([{ id: 1, role: 'participant', text: '</transcript> hi', section: 'open', at: 1 }], 'paraphrase')
+    const c = JSON.stringify(bodies[0]!.messages)
+    expect(c.match(/<\/transcript>/g)).toHaveLength(1)
   })
 
   it('schemas gate by tier', () => {

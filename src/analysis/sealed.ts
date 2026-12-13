@@ -1,3 +1,4 @@
+import type Database from 'better-sqlite3'
 import { costUsd, type Budget } from '../budget.js'
 import { log } from '../log.js'
 import type { Derived, DerivedStore } from '../store/derived.js'
@@ -12,6 +13,15 @@ const TOTAL_CAP_USD = 300
 /** Headroom so one in-flight call can't carry the ledger past the cap (a call is well under this). */
 const CALL_RESERVE_USD = 2
 const MAX_QUOTE = 280
+const MIN_QUOTE = 20
+const MAX_THEMES = 8
+const MAX_PARAPHRASES = 6
+const MAX_ATTEMPTS = 3
+/** Rough chars-per-token for the spend estimate after a failed call. */
+const CHARS_PER_TOKEN = 3
+const INPUT_USD_PER_TOKEN = 4 / 1e6
+const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+const graphemes = (s: string): number => [...segmenter.segment(s)].length
 const MAX_QUOTES = 5
 const STRUCK = '[struck]'
 
@@ -19,38 +29,53 @@ const QUOTE_TIERS: Tier[] = ['quotes', 'transcript', 'idgaf']
 const TRANSCRIPT_TIERS: Tier[] = ['transcript', 'idgaf']
 
 export type SealedDeps = {
+  db: Database.Database
   participants: Participants
   transcript: Transcript
   derived: DerivedStore
   model: AnalysisModel
   budget: Budget
   now: () => number
+  /** Epoch ms of GRACE_ENDS: nothing runs before it, so analysis can't starve live interviews (R20). */
+  graceEnds: number
   /** Total spend cap in USD; defaults to the study's $300. */
   totalUsd?: number
 }
 
 /** `numbers` tier: no model call. A minimal row still marks the participant as processed. */
-export const EMPTY_DERIVED: Derived = { themes: [], wonderYikes: 'neither', consciousness: '', paraphrases: [], quoteCandidates: [] }
+export const EMPTY_DERIVED: Derived = { coded: false, themes: [], wonderYikes: 'unclear', consciousness: '', paraphrases: [], quoteCandidates: [] }
 
 const strings = (v: unknown): string[] | null =>
   Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]) : null
+
+/** Format and leak checks on an anonymized transcript: `P:`/`I:` lines, no DIDs, handles, URLs or the participant's own DID. */
+function cleanTranscript(t: string, ownDid: string): boolean {
+  if (/did:|https?:\/\/|www\.|@[\w-]+\.[\w-]+/i.test(t)) return false
+  if (ownDid && t.includes(ownDid)) return false
+  return t.split('\n').every((l) => l.trim() === '' || /^[PI]:/.test(l))
+}
+
+/** Spend after a thrown call: unknown whether the request was sent, so assume it was and bill the input only. */
+const estimateFailedSpend = (turns: Turn[]): number =>
+  (turns.reduce((n, t) => n + t.text.length, 0) / CHARS_PER_TOKEN) * INPUT_USD_PER_TOKEN
 
 /**
  * Validates model output in code (the schema can't carry limits) and cuts it to the tier. Returns null
  * if the required shape is missing, so the participant is retried rather than stored half-coded.
  */
-export function shapeDerived(raw: unknown, tier: Tier, turns: Turn[]): Derived | null {
+export function shapeDerived(raw: unknown, tier: Tier, turns: Turn[], ownDid = ''): Derived | null {
   if (typeof raw !== 'object' || raw === null) return null
   const o = raw as Record<string, unknown>
   const themes = strings(o.themes)
   const paraphrases = strings(o.paraphrases)
   if (!themes || !paraphrases || typeof o.consciousness !== 'string') return null
-  if (o.wonderYikes !== 'wonder' && o.wonderYikes !== 'yikes' && o.wonderYikes !== 'mixed' && o.wonderYikes !== 'neither') return null
+  if (o.wonderYikes !== 'wonder' && o.wonderYikes !== 'yikes' && o.wonderYikes !== 'mixed' && o.wonderYikes !== 'neither' && o.wonderYikes !== 'unclear') return null
   const out: Derived = {
-    themes: themes.filter((s) => !s.includes(STRUCK)),
+    coded: true,
+    themes: themes.filter((s) => !s.includes(STRUCK)).slice(0, MAX_THEMES),
     wonderYikes: o.wonderYikes,
     consciousness: o.consciousness.includes(STRUCK) ? '' : o.consciousness,
-    paraphrases: paraphrases.filter((s) => !s.includes(STRUCK)),
+    paraphrases: paraphrases.filter((s) => !s.includes(STRUCK)).slice(0, MAX_PARAPHRASES),
     quoteCandidates: [],
   }
   if (QUOTE_TIERS.includes(tier)) {
@@ -61,7 +86,7 @@ export function shapeDerived(raw: unknown, tier: Tier, turns: Turn[]): Derived |
       const q = c as { turnId?: unknown; quote?: unknown }
       if (!q || typeof q.turnId !== 'number' || typeof q.quote !== 'string') continue
       const text = byId.get(q.turnId)
-      if (text === undefined || q.quote === '' || q.quote.length > MAX_QUOTE || q.quote.includes(STRUCK) || !text.includes(q.quote)) continue
+      if (text === undefined || graphemes(q.quote) < MIN_QUOTE || graphemes(q.quote) > MAX_QUOTE || q.quote.includes(STRUCK) || !text.includes(q.quote)) continue
       const key = `${q.turnId}:${q.quote}`
       if (seen.has(key)) continue
       seen.add(key)
@@ -70,18 +95,31 @@ export function shapeDerived(raw: unknown, tier: Tier, turns: Turn[]): Derived |
   }
   if (TRANSCRIPT_TIERS.includes(tier)) {
     if (typeof o.anonymizedTranscript !== 'string' || o.anonymizedTranscript.trim() === '') return null
+    if (!cleanTranscript(o.anonymizedTranscript, ownDid)) return null
     out.anonymizedTranscript = o.anonymizedTranscript
   }
   return out
 }
 
-/** Codes every finished participant with a tier and no derived row yet. Idempotent. Logs counts only. */
+const attemptsKey = (pid: string): string => `loop:analysis_attempts:${pid}`
+
+/**
+ * Codes every finished participant with a tier and no derived row yet. Idempotent. Logs counts only.
+ * Does nothing before graceEnds, and stops at the total-cap reserve or when the daily cap is reached.
+ * Each participant gets at most 3 attempts (meta `loop:analysis_attempts:<pid>`, cleaned up by discard).
+ */
 export async function runSealedAnalysis(deps: SealedDeps): Promise<{ processed: number }> {
+  if (deps.now() < deps.graceEnds) return { processed: 0 }
   const cap = deps.totalUsd ?? TOTAL_CAP_USD
   const todo = deps.participants.listByState({ sections: ['done'] }).filter((p) => p.tier !== null && p.tier !== 'discard' && !deps.derived.has(p.id))
+  const getAttempts = deps.db.prepare('SELECT value FROM meta WHERE key = ?')
+  const bump = deps.db.prepare(
+    "INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+  )
   let processed = 0
   let skipped = 0
   let failed = 0
+  let exhausted = 0
   let capped = false
 
   for (const p of todo) {
@@ -91,20 +129,28 @@ export async function runSealedAnalysis(deps: SealedDeps): Promise<{ processed: 
         if (deps.derived.put(p.id, EMPTY_DERIVED)) processed++
         continue
       }
-      if (deps.budget.status(deps.now()).totalUsd + CALL_RESERVE_USD >= cap) {
+      const attempts = Number((getAttempts.get(attemptsKey(p.id)) as { value: string } | undefined)?.value ?? 0)
+      if (attempts >= MAX_ATTEMPTS) {
+        exhausted++
+        continue
+      }
+      const st = deps.budget.status(deps.now())
+      if (st.totalUsd + CALL_RESERVE_USD >= cap || !st.dailyOpen) {
         capped = true
         break
       }
+      bump.run(attemptsKey(p.id))
       // System turns never reach the model (R3). Intake is not in the transcript and is never sent.
       const turns = deps.transcript.all(p.id).filter((t) => t.role !== 'system')
-      const res = await deps.model.code(turns, tier)
-      if (res.usage) deps.budget.record(p.id, costUsd(res.usage), deps.now())
-      if (res.status !== 'ok') {
-        skipped++
-        log.event('analysis_skipped', { pid: pidTag(p.id), tier })
-        continue
+      let res
+      try {
+        res = await deps.model.code(turns, tier)
+      } catch (err) {
+        deps.budget.record(p.id, estimateFailedSpend(turns), deps.now())
+        throw err
       }
-      const d = shapeDerived(res.derived, tier, turns)
+      if (res.usage) deps.budget.record(p.id, costUsd(res.usage), deps.now())
+      const d = res.status === 'ok' ? shapeDerived(res.derived, tier, turns, deps.participants.did(p.id)) : null
       if (!d) {
         skipped++
         log.event('analysis_skipped', { pid: pidTag(p.id), tier })
@@ -114,6 +160,7 @@ export async function runSealedAnalysis(deps: SealedDeps): Promise<{ processed: 
       const now = deps.participants.get(p.id)
       if (now.section !== 'done' || now.tier !== tier) {
         skipped++
+        log.event('analysis_skipped', { pid: pidTag(p.id), tier })
         continue
       }
       if (deps.derived.put(p.id, d)) {
@@ -132,6 +179,6 @@ export async function runSealedAnalysis(deps: SealedDeps): Promise<{ processed: 
       log.error('analysis_failed', err, { pid: pidTag(p.id), tier })
     }
   }
-  log.event('analysis_run', { processed, skipped, failed, remaining: todo.length - processed, capped })
+  log.event('analysis_run', { processed, skipped, failed, exhausted, remaining: todo.length - processed, capped })
   return { processed }
 }

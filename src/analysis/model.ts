@@ -29,7 +29,7 @@ const WITH_TRANSCRIPT: Tier[] = ['transcript', 'idgaf']
 export function analysisSchema(tier: Tier) {
   const properties: Record<string, unknown> = {
     themes: { type: 'array', items: { type: 'string' } },
-    wonderYikes: { type: 'string', enum: ['wonder', 'yikes', 'mixed', 'neither'] },
+    wonderYikes: { type: 'string', enum: ['wonder', 'yikes', 'mixed', 'neither', 'unclear'] },
     consciousness: { type: 'string' },
     paraphrases: { type: 'array', items: { type: 'string' } },
   }
@@ -52,7 +52,8 @@ export function analysisSchema(tier: Tier) {
 export function transcriptInput(turns: Turn[]): string {
   return turns
     .filter((t) => t.role !== 'system')
-    .map((t) => JSON.stringify({ turnId: t.id, role: t.role, text: t.text }))
+    // `<` is escaped so participant text can't close the <transcript> wrapper.
+    .map((t) => JSON.stringify({ turnId: t.id, role: t.role, text: t.text }).replace(/</g, '\\u003c'))
     .join('\n')
 }
 

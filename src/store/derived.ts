@@ -4,8 +4,10 @@ import type { Participants } from './participants.js'
 
 /** What the sealed analysis keeps about one participant (spec: derived results only, never raw transcript). */
 export type Derived = {
+  /** false for rows with no model coding (the numbers tier); export must skip them. */
+  coded: boolean
   themes: string[]
-  wonderYikes: 'wonder' | 'yikes' | 'mixed' | 'neither'
+  wonderYikes: 'wonder' | 'yikes' | 'mixed' | 'neither' | 'unclear'
   consciousness: string
   paraphrases: string[]
   quoteCandidates: { turnId: number; quote: string }[]

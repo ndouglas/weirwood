@@ -193,6 +193,10 @@ export class Participants {
     this.db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('loop:discard:' || ?, '1')").run(id)
   }
 
+  clearDiscardPending(id: string): void {
+    this.db.prepare("DELETE FROM meta WHERE key = 'loop:discard:' || ?").run(id)
+  }
+
   pendingDiscards(): string[] {
     const rows = this.db.prepare("SELECT key FROM meta WHERE key LIKE 'loop:discard:%'").all() as { key: string }[]
     return rows.map((r) => r.key.slice('loop:discard:'.length))

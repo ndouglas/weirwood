@@ -91,7 +91,9 @@ export class Loop {
     this.timer = setInterval(() => {
       if (this.busy) return
       this.busy = true
-      void this.tick(this.clock()).finally(() => (this.busy = false))
+      this.tick(this.clock())
+        .catch((e: unknown) => log.error('turn_failed', e))
+        .finally(() => (this.busy = false))
     }, TICK_MS)
   }
 
@@ -105,7 +107,20 @@ export class Loop {
   tick(now: number): Promise<void> {
     return this.serial(async () => {
       // Finish discards the consent page recorded but a crash interrupted.
-      for (const pid of this.d.participants.pendingDiscards()) await this.discardNow(pid, COPY.stopDone)
+      // One failure (busy checkpoint, VACUUM, DB error) must not block the rest of the tick.
+      for (const pid of this.d.participants.pendingDiscards()) {
+        try {
+          try {
+            this.d.participants.get(pid)
+          } catch {
+            this.d.participants.clearDiscardPending(pid) // orphaned marker: the row is already gone
+            continue
+          }
+          await this.discardNow(pid, COPY.stopDone)
+        } catch (e) {
+          log.error('turn_failed', e, { pid: pidTag(pid) })
+        }
+      }
       try {
         await this.poll(now)
       } catch (e) {

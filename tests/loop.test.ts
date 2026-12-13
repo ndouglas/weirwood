@@ -673,6 +673,35 @@ describe('Loop: outbox and discard', () => {
     expect(w.chat.left).toEqual([convo])
   })
 
+  it('a throwing participants.discard does not stop the rest of the tick (poll, turns, drain)', async () => {
+    const w = world()
+    await ready(w)
+    const a = await join(w, 1)
+    const b = await join(w, 2)
+    w.participants.markDiscardPending(a.pid)
+    const real = w.participants.discard.bind(w.participants)
+    vi.spyOn(w.participants, 'discard').mockImplementationOnce(() => {
+      throw new Error('SECRET busy')
+    })
+    w.chat.queueEvents([w.message(b.convo, b.did, 'still here')])
+    await expect(w.loop.tick(T0 + MIN)).resolves.toBeUndefined()
+    expect(w.model.requests.length).toBeGreaterThan(0)
+    expect(w.sentTo(b.convo).length).toBeGreaterThan(1)
+    expect(stdout.mock.calls.map((c: unknown[]) => String(c[0])).join('')).not.toContain('SECRET')
+    expect(w.participants.pendingDiscards()).toEqual([a.pid]) // retried next tick
+    vi.mocked(w.participants.discard).mockImplementation(real)
+    await w.loop.tick(T0 + 2 * MIN)
+    expect(w.participants.pendingDiscards()).toEqual([])
+  })
+
+  it('an orphaned discard marker (row already gone) is cleared', async () => {
+    const w = world()
+    await ready(w)
+    w.db.prepare("INSERT INTO meta (key, value) VALUES ('loop:discard:ghost', '1')").run()
+    await w.loop.tick(T0 + MIN)
+    expect(w.participants.pendingDiscards()).toEqual([])
+  })
+
   it('feeds the metrics sink: started, turns and discards', async () => {
     const w = world()
     await ready(w)

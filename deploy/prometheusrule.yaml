@@ -1,0 +1,39 @@
+# Budget is $300 total, $100/day. Thresholds: 50% / 75% / 90% of total, and the daily cap.
+# Metric names come from src/metrics.ts. Lives in `monitoring` like the other rules.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: weirwood-spend
+  namespace: monitoring
+  labels:
+    # Must match the Prometheus ruleSelector (release=monitoring-kube-prometheus-stack)
+    # or the rule is silently never loaded.
+    release: monitoring-kube-prometheus-stack
+spec:
+  groups:
+    - name: weirwood-spend
+      rules:
+        - alert: WeirwoodSpend50Percent
+          expr: spend_usd_total >= 150
+          labels: { severity: info }
+          annotations:
+            summary: "weirwood has spent half of its $300 budget"
+            description: "spend_usd_total is {{ $value }} USD of 300."
+        - alert: WeirwoodSpend75Percent
+          expr: spend_usd_total >= 225
+          labels: { severity: warning }
+          annotations:
+            summary: "weirwood has spent 75% of its $300 budget"
+            description: "spend_usd_total is {{ $value }} USD of 300. New interviews close at 85% (255)."
+        - alert: WeirwoodSpend90Percent
+          expr: spend_usd_total >= 270
+          labels: { severity: critical }
+          annotations:
+            summary: "weirwood has spent 90% of its $300 budget"
+            description: "spend_usd_total is {{ $value }} USD of 300. Interviews are closed; only wrap-up and analysis remain."
+        - alert: WeirwoodDailyCap
+          expr: spend_usd_today >= 100
+          labels: { severity: warning }
+          annotations:
+            summary: "weirwood hit its $100 daily spend cap"
+            description: "spend_usd_today is {{ $value }} USD. Turns are deferred until 00:00 America/New_York."

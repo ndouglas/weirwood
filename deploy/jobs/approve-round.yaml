@@ -1,0 +1,47 @@
+# Queues quote/transcript approval requests. Run WITH the Deployment up: serve drains the outbox and sends the DMs.
+# Create with: sed "s#IMAGE_PLACEHOLDER#$IMG#" deploy/jobs/approve-round.yaml | kubectl create -f -
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: weirwood-approve-round-
+  namespace: weirwood
+  labels: { app: weirwood-job, weirwood-job: approve-round }
+spec:
+  # Never retry: analyze spends money, purge and leave-all are destructive and report by exit code.
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels: { app: weirwood-job, weirwood-job: approve-round }
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: weirwood
+          # Replace IMAGE_PLACEHOLDER with the Deployment's image (runbook shows the sed).
+          image: IMAGE_PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/cli.js", "approve-round"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          envFrom:
+            - configMapRef: { name: weirwood-config }
+            - secretRef: { name: weirwood }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 512Mi }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: weirwood-data }
+        - name: tmp
+          emptyDir: {}

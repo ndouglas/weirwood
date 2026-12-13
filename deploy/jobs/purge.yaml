@@ -1,0 +1,48 @@
+# DESTRUCTIVE: leaves every DM, deletes every row and the database files. The Deployment MUST be scaled to 0
+# (purge refuses while serve's heartbeat is fresh). Exit 1 with a leave failure: run leave-all, then purge again.
+# Create with: sed "s#IMAGE_PLACEHOLDER#$IMG#" deploy/jobs/purge.yaml | kubectl create -f -
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: weirwood-purge-
+  namespace: weirwood
+  labels: { app: weirwood-job, weirwood-job: purge }
+spec:
+  # Never retry: analyze spends money, purge and leave-all are destructive and report by exit code.
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels: { app: weirwood-job, weirwood-job: purge }
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: weirwood
+          # Replace IMAGE_PLACEHOLDER with the Deployment's image (runbook shows the sed).
+          image: IMAGE_PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/cli.js", "purge", "--yes-delete-everything"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          envFrom:
+            - configMapRef: { name: weirwood-config }
+            - secretRef: { name: weirwood }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 512Mi }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: weirwood-data }
+        - name: tmp
+          emptyDir: {}

@@ -1,0 +1,22 @@
+# Copy to goldentooth gitops: apps/weirwood.yaml (the Flux Kustomization, listed in apps/kustomization.yaml).
+# The app itself goes in apps/weirwood/ (this repo's deploy/*.yaml minus jobs/ and flux/, plus secret.sops.yaml).
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: weirwood
+  namespace: flux-system
+spec:
+  interval: 30m0s
+  path: ./apps/weirwood
+  prune: true
+  retryInterval: 2m0s
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  timeout: 3m0s
+  wait: true
+  decryption:
+    provider: sops
+    secretRef:
+      name: sops-age

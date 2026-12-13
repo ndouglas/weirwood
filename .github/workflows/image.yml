@@ -1,0 +1,37 @@
+name: image
+
+# Builds and publishes the container image to GHCR on every push to main. The tag format
+# `<run_number>-<sha>` is what the gitops ImagePolicy filters on (^[0-9]+-[a-f0-9]+$). The cluster is
+# arm64, so build both architectures.
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/ndouglas/weirwood:${{ github.run_number }}-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

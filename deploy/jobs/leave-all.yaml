@@ -1,0 +1,47 @@
+# Recovery: leaves every DM Bluesky lists for the bot. Needs no database (so it works after purge too).
+# Create with: sed "s#IMAGE_PLACEHOLDER#$IMG#" deploy/jobs/leave-all.yaml | kubectl create -f -
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: weirwood-leave-all-
+  namespace: weirwood
+  labels: { app: weirwood-job, weirwood-job: leave-all }
+spec:
+  # Never retry: analyze spends money, purge and leave-all are destructive and report by exit code.
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels: { app: weirwood-job, weirwood-job: leave-all }
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: weirwood
+          # Replace IMAGE_PLACEHOLDER with the Deployment's image (runbook shows the sed).
+          image: IMAGE_PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/cli.js", "leave-all", "--yes-leave-every-dm"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          envFrom:
+            - configMapRef: { name: weirwood-config }
+            - secretRef: { name: weirwood }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 512Mi }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: weirwood-data }
+        - name: tmp
+          emptyDir: {}

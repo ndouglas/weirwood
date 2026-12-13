@@ -1,6 +1,7 @@
 export class HttpError extends Error {
-  constructor(public status: number, public url: string, body: string) {
-    super(`HTTP ${status} from ${url}: ${body.slice(0, 200)}`)
+  /** Message is content-free: no URL, no response body. */
+  constructor(public status: number) {
+    super(`HTTP ${status}`)
   }
 }
 
@@ -28,8 +29,7 @@ export function fetchJson<T = unknown>(url: string, opts: FetchOpts = {}): Promi
           signal: AbortSignal.timeout(timeoutMs),
         })
         if (r.ok) return (await r.json()) as T
-        const body = await r.text()
-        const err = new HttpError(r.status, url, body)
+        const err = new HttpError(r.status)
         if (r.status === 429 || r.status >= 500) { lastErr = err; continue }
         throw err
       } catch (e) {

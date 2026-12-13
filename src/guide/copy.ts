@@ -117,4 +117,8 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
   /** Model-facing: added as a system note when the participant types "skip". */
   skipNote:
     '[Note from the study software] The participant typed "skip". Drop the current question without comment and ask the next one. If the skipped question asked for p(doom), p(foom), p(zoo) or which they\'d most like to be wrong about, record "declined" for it. If that leaves this section\'s ground covered, set sectionDone.',
+
+  /** Sent in place of a reply when the model declines to answer (stop_reason "refusal"). */
+  modelRefusal:
+    "Sorry, I couldn't put together a reply to that one. Could you say it a different way, or we can move on to something else?",
 } as const

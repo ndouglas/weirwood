@@ -1,0 +1,196 @@
+import Anthropic from '@anthropic-ai/sdk'
+import type { Usage } from './budget.js'
+import { COPY } from './guide/copy.js'
+import { INTERVIEWER_PROMPT, STIMULUS } from './guide/guide.js'
+import type { Turn } from './store/transcript.js'
+import type { CapturedFields, Section } from './types.js'
+
+export type Sidecar = {
+  sectionDone: boolean
+  captured: Partial<CapturedFields>
+  strikeSpans?: { turnId: number; quote: string }[]
+}
+
+/**
+ * `history` is the source of truth and already includes this turn's system notes (R3).
+ * `systemNotes` are the notes added this turn; any not already at the tail of history are appended.
+ */
+export type TurnRequest = { history: Turn[]; systemNotes: string[]; section: Section }
+export type TurnResult = { reply: string; sidecar: Sidecar; usage: Usage }
+
+export interface InterviewModel {
+  turn(req: TurnRequest): Promise<TurnResult>
+}
+
+export const MODEL_ID = 'claude-opus-5-5'
+const SYSTEM_TEXT = INTERVIEWER_PROMPT + STIMULUS
+const CACHE = { type: 'ephemeral', ttl: '1h' } as const
+/** The API needs a user message first; used when history has none to start from (the first turn after intake). */
+const OPENING_USER = '(The participant has finished intake and is ready. Begin.)'
+
+const rating = { type: 'integer', minimum: 1, maximum: 7 }
+const probability = { anyOf: [{ type: 'number' }, { type: 'string', enum: ['declined'] }] }
+
+/** Structured-output schema. cardRatings is an array here because strict schemas can't have free-form keys. */
+export const SIDECAR_SCHEMA = {
+  type: 'object',
+  properties: {
+    reply: { type: 'string' },
+    sectionDone: { type: 'boolean' },
+    captured: {
+      type: 'object',
+      properties: {
+        pDoom: probability,
+        pFoom: probability,
+        pZoo: probability,
+        wrongAbout: { type: 'string', enum: ['doom', 'foom', 'zoo', 'declined'] },
+        stimulusWonderYikes: rating,
+        cardRatings: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: { cardId: { type: 'string' }, rating },
+            required: ['cardId', 'rating'],
+            additionalProperties: false,
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+    strikeSpans: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { turnId: { type: 'integer' }, quote: { type: 'string' } },
+        required: ['turnId', 'quote'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['reply', 'sectionDone', 'captured', 'strikeSpans'],
+  additionalProperties: false,
+} as const
+
+type Msg = { role: 'user' | 'assistant' | 'system'; content: string }
+
+/** Maps stored turns to API messages and the system-prompt tail. Exported for tests. */
+export function buildMessages(req: TurnRequest): { messages: Msg[]; systemTail: string[] } {
+  const turns = [...req.history]
+  const notes = req.systemNotes
+  const tail = turns.slice(turns.length - notes.length)
+  const present = notes.length > 0 && tail.length === notes.length && tail.every((t, i) => t.role === 'system' && t.text === notes[i])
+  if (!present) for (const n of notes) turns.push({ id: -1, role: 'system', text: n, section: req.section, at: 0 })
+
+  const messages: Msg[] = []
+  const systemTail: string[] = []
+  for (const t of turns) {
+    const role: Msg['role'] = t.role === 'participant' ? 'user' : t.role === 'interviewer' ? 'assistant' : 'system'
+    // System messages must follow a user message; earlier ones go to the system prompt (after the cached prefix).
+    if (role === 'system' && !messages.some((m) => m.role === 'user')) {
+      systemTail.push(t.text)
+      continue
+    }
+    const text = role === 'user' && req.section === 'strike' ? `[turn ${t.id}] ${t.text}` : t.text
+    const last = messages[messages.length - 1]
+    if (last && last.role === role) last.content += `\n\n${text}`
+    else messages.push({ role, content: text })
+  }
+  if (messages.length === 0 || messages[0]!.role !== 'user') messages.unshift({ role: 'user', content: OPENING_USER })
+  if (messages[messages.length - 1]!.role === 'assistant') throw new Error('history must end on a participant or system turn')
+  return { messages, systemTail }
+}
+
+const empty = (): Sidecar => ({ sectionDone: false, captured: {} })
+
+function parseSidecar(raw: unknown): { reply: string; sidecar: Sidecar } | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const o = raw as Record<string, unknown>
+  if (typeof o.reply !== 'string') return null
+  const captured = { ...((typeof o.captured === 'object' && o.captured !== null ? o.captured : {}) as Record<string, unknown>) }
+  const cr = captured.cardRatings
+  if (Array.isArray(cr)) {
+    const rec: Record<string, number> = {}
+    for (const e of cr as { cardId?: unknown; rating?: unknown }[]) {
+      if (e && typeof e.cardId === 'string' && typeof e.rating === 'number') rec[e.cardId] = e.rating
+    }
+    captured.cardRatings = rec
+  }
+  const spans = Array.isArray(o.strikeSpans)
+    ? (o.strikeSpans as { turnId?: unknown; quote?: unknown }[]).filter(
+        (s): s is { turnId: number; quote: string } => !!s && typeof s.turnId === 'number' && typeof s.quote === 'string',
+      )
+    : []
+  return {
+    reply: o.reply,
+    sidecar: { sectionDone: o.sectionDone === true, captured: captured as Partial<CapturedFields>, strikeSpans: spans },
+  }
+}
+
+export class AnthropicModel implements InterviewModel {
+  private readonly client: Anthropic
+
+  constructor(opts: { apiKey: string; fetch?: typeof fetch; baseURL?: string }) {
+    this.client = new Anthropic({ apiKey: opts.apiKey, fetch: opts.fetch, baseURL: opts.baseURL })
+  }
+
+  async turn(req: TurnRequest): Promise<TurnResult> {
+    const { messages, systemTail } = buildMessages(req)
+    const system = [
+      { type: 'text' as const, text: SYSTEM_TEXT, cache_control: CACHE },
+      ...(systemTail.length ? [{ type: 'text' as const, text: systemTail.join('\n\n') }] : []),
+    ]
+    const stream = this.client.beta.messages.stream({
+      model: MODEL_ID,
+      max_tokens: 16000,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'medium', format: { type: 'json_schema', schema: SIDECAR_SCHEMA } },
+      cache_control: CACHE,
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      system,
+      messages,
+    })
+    const msg = await stream.finalMessage()
+    const u = msg.usage
+    const usage: Usage = {
+      input_tokens: u.input_tokens ?? 0,
+      output_tokens: u.output_tokens ?? 0,
+      cache_read_input_tokens: u.cache_read_input_tokens ?? 0,
+      ...(u.cache_creation
+        ? {
+            cache_creation: {
+              ephemeral_5m_input_tokens: u.cache_creation.ephemeral_5m_input_tokens ?? 0,
+              ephemeral_1h_input_tokens: u.cache_creation.ephemeral_1h_input_tokens ?? 0,
+            },
+          }
+        : u.cache_creation_input_tokens
+          ? { cache_creation_input_tokens: u.cache_creation_input_tokens }
+          : {}),
+    } as Usage
+    if (msg.stop_reason === 'refusal') return { reply: COPY.modelRefusal, sidecar: empty(), usage }
+    const text = msg.content.map((b) => (b.type === 'text' ? b.text : '')).join('')
+    try {
+      const parsed = parseSidecar(JSON.parse(text))
+      if (parsed) return { ...parsed, usage }
+    } catch {
+      // fall through: raw text becomes the reply
+    }
+    return { reply: text, sidecar: empty(), usage }
+  }
+}
+
+/** Scriptable stand-in for tests: a list of results (consumed in order) or a function. Records requests. */
+export class FakeModel implements InterviewModel {
+  readonly requests: TurnRequest[] = []
+  private i = 0
+
+  constructor(private readonly script: TurnResult[] | ((req: TurnRequest) => TurnResult | Promise<TurnResult>)) {}
+
+  async turn(req: TurnRequest): Promise<TurnResult> {
+    this.requests.push(structuredClone(req))
+    if (typeof this.script === 'function') return this.script(req)
+    const r = this.script[this.i++]
+    if (!r) throw new Error('FakeModel script exhausted')
+    return r
+  }
+}

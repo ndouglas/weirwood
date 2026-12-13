@@ -1,7 +1,8 @@
 import type Database from 'better-sqlite3'
 import type { Keyring } from '../crypto.js'
 import type { Section } from '../types.js'
-import type { Participants } from './participants.js'
+import { log } from '../log.js'
+import { pidTag, type Participants } from './participants.js'
 
 export type Role = 'participant' | 'interviewer' | 'system'
 export type Turn = { id: number; role: Role; text: string; section: Section; at: number }
@@ -38,48 +39,77 @@ export class Transcript {
   }
 
   /**
-   * Replace each verbatim occurrence of every quote with "[struck]" in participant turns only.
-   * A span is rejected if its turn is missing, belongs to someone else, is not a participant
-   * turn, or does not contain the quote verbatim. Afterwards VACUUM and truncate the WAL so no
-   * copy of the old sealed row survives on disk. Must not be called inside a transaction.
+   * Strike spans from participant turns. Every span is matched against the ORIGINAL turn text;
+   * the union of all matched ranges (every occurrence, overlapping or adjacent ranges merged)
+   * is replaced by one "[struck]" each, so the result does not depend on span order.
+   * Identical {turnId, quote} pairs count once. A span is rejected if its turn is missing, is
+   * someone else's, is not a participant turn, or the quote is empty, equals the marker, or is
+   * not in the original text. Afterwards VACUUM and truncate the WAL (retried) so no copy of the
+   * old sealed row survives; `scrubbed` is false if the checkpoint stayed busy.
+   * Must not be called inside a transaction.
    */
-  redact(pid: string, spans: { turnId: number; quote: string }[]): { applied: number; rejected: number } {
+  redact(pid: string, spans: { turnId: number; quote: string }[]): { applied: number; rejected: number; scrubbed: boolean } {
+    if (this.db.inTransaction) throw new Error('redact must not run inside a transaction')
     const dek = this.participants.dataKey(pid)
     let applied = 0
     let rejected = 0
-    this.db.transaction(() => {
-      const texts = new Map<number, string>()
-      const dirty = new Set<number>()
-      for (const { turnId, quote } of spans) {
-        let text = texts.get(turnId)
-        if (text === undefined) {
-          const r = this.db.prepare('SELECT sealed FROM turns WHERE id = ? AND participant_id = ? AND role = ?').get(turnId, pid, 'participant') as
-            | { sealed: Buffer }
-            | undefined
-          if (!r) {
-            rejected++
-            continue
-          }
-          text = this.keys.open(dek, r.sealed, `${pid}:${turnId}`)
-        }
-        if (quote === '' || !text.includes(quote)) {
-          texts.set(turnId, text)
-          rejected++
-          continue
-        }
-        texts.set(turnId, text.replaceAll(quote, STRUCK))
-        dirty.add(turnId)
-        applied++
+    const unique = new Map<string, { turnId: number; quote: string }>()
+    for (const s of spans) unique.set(JSON.stringify([s.turnId, s.quote]), s)
+
+    const texts = new Map<number, string | null>()
+    const ranges = new Map<number, [number, number][]>()
+    const original = (turnId: number): string | null => {
+      if (!texts.has(turnId)) {
+        const r = this.db.prepare('SELECT sealed FROM turns WHERE id = ? AND participant_id = ? AND role = ?').get(turnId, pid, 'participant') as
+          | { sealed: Buffer }
+          | undefined
+        texts.set(turnId, r ? this.keys.open(dek, r.sealed, `${pid}:${turnId}`) : null)
       }
-      for (const turnId of dirty) {
-        this.db.prepare('UPDATE turns SET sealed = ? WHERE id = ?').run(this.keys.seal(dek, texts.get(turnId)!, `${pid}:${turnId}`), turnId)
+      return texts.get(turnId)!
+    }
+    for (const { turnId, quote } of unique.values()) {
+      const text = original(turnId)
+      if (text === null || quote === '' || quote === STRUCK || !text.includes(quote)) {
+        rejected++
+        continue
+      }
+      const list = ranges.get(turnId) ?? []
+      for (let at = text.indexOf(quote); at !== -1; at = text.indexOf(quote, at + 1)) list.push([at, at + quote.length])
+      ranges.set(turnId, list)
+      applied++
+    }
+
+    if (applied === 0) return { applied, rejected, scrubbed: true }
+
+    this.db.transaction(() => {
+      for (const [turnId, list] of ranges) {
+        list.sort((a, b) => a[0] - b[0])
+        const merged: [number, number][] = []
+        for (const r of list) {
+          const last = merged[merged.length - 1]
+          if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1])
+          else merged.push([r[0], r[1]])
+        }
+        const text = texts.get(turnId)!
+        let out = ''
+        let pos = 0
+        for (const [a, b] of merged) {
+          out += text.slice(pos, a) + STRUCK
+          pos = b
+        }
+        out += text.slice(pos)
+        this.db.prepare('UPDATE turns SET sealed = ? WHERE id = ?').run(this.keys.seal(dek, out, `${pid}:${turnId}`), turnId)
       }
     })()
-    if (applied > 0) {
-      this.db.exec('VACUUM')
+
+    this.db.exec('VACUUM')
+    let scrubbed = false
+    for (let attempt = 0; attempt < 3 && !scrubbed; attempt++) {
+      if (attempt > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * attempt)
       const r = this.db.pragma('wal_checkpoint(TRUNCATE)') as { busy: number }[]
-      if (r[0]?.busy) throw new Error('wal checkpoint busy after redaction')
+      scrubbed = !r[0]?.busy
     }
-    return { applied, rejected }
+    if (!scrubbed) log.event('scrub_incomplete', { pid: pidTag(pid) })
+    return { applied, rejected, scrubbed }
   }
 }

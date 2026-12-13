@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { captureStdout } from './helpers.js'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { Participants } from '../src/store/participants.js'
 import { Transcript } from '../src/store/transcript.js'
@@ -9,7 +10,7 @@ function setup(db: Database.Database = tempDb()) {
   const keys = testKeyring()
   const participants = new Participants(db, keys)
   const pid = participants.create('did:plc:transcriptcanary', 'convo-t', 1000).id
-  return { db, pid, t: new Transcript(db, participants, keys) }
+  return { db, pid, participants, t: new Transcript(db, participants, keys) }
 }
 
 describe('Transcript', () => {
@@ -36,27 +37,27 @@ describe('Transcript', () => {
   it('redact replaces every verbatim occurrence with [struck]', () => {
     const { t, pid } = setup()
     const id = t.append(pid, 'participant', 'my boss Alice said Alice is wrong', 'warmup', 10)
-    expect(t.redact(pid, [{ turnId: id, quote: 'Alice' }])).toEqual({ applied: 1, rejected: 0 })
+    expect(t.redact(pid, [{ turnId: id, quote: 'Alice' }])).toEqual({ applied: 1, rejected: 0, scrubbed: true })
     expect(t.all(pid)[0]!.text).toBe('my boss [struck] said [struck] is wrong')
   })
 
   it('applies several spans on one turn', () => {
     const { t, pid } = setup()
     const id = t.append(pid, 'participant', 'alpha beta gamma', 'warmup', 10)
-    expect(t.redact(pid, [{ turnId: id, quote: 'alpha' }, { turnId: id, quote: 'gamma' }])).toEqual({ applied: 2, rejected: 0 })
+    expect(t.redact(pid, [{ turnId: id, quote: 'alpha' }, { turnId: id, quote: 'gamma' }])).toEqual({ applied: 2, rejected: 0, scrubbed: true })
     expect(t.all(pid)[0]!.text).toBe('[struck] beta [struck]')
   })
 
   it('counts a quote not present verbatim as rejected and changes nothing', () => {
     const { t, pid } = setup()
     const id = t.append(pid, 'participant', 'hello world', 'warmup', 10)
-    expect(t.redact(pid, [{ turnId: id, quote: 'Hello' }, { turnId: id, quote: '' }])).toEqual({ applied: 0, rejected: 2 })
+    expect(t.redact(pid, [{ turnId: id, quote: 'Hello' }, { turnId: id, quote: '' }])).toEqual({ applied: 0, rejected: 2, scrubbed: true })
     expect(t.all(pid)[0]!.text).toBe('hello world')
   })
 
   it('rejects spans targeting interviewer or system turns, unknown turns, or another participant', () => {
-    const { t, pid, db } = setup()
-    const other = new Participants(db, testKeyring()).create('did:plc:other', 'convo-o', 1).id
+    const { t, pid, participants } = setup()
+    const other = participants.create('did:plc:other', 'convo-o', 1).id
     const i = t.append(pid, 'interviewer', 'secret question', 'warmup', 10)
     const s = t.append(pid, 'system', 'secret note', 'warmup', 11)
     const o = t.append(other, 'participant', 'secret mine', 'warmup', 12)
@@ -67,7 +68,7 @@ describe('Transcript', () => {
         { turnId: o, quote: 'secret' },
         { turnId: 99999, quote: 'secret' },
       ]),
-    ).toEqual({ applied: 0, rejected: 4 })
+    ).toEqual({ applied: 0, rejected: 4, scrubbed: true })
     expect(t.all(pid).map((x) => x.text)).toEqual(['secret question', 'secret note'])
     expect(t.all(other)[0]!.text).toBe('secret mine')
   })
@@ -82,7 +83,7 @@ describe('Transcript', () => {
       // Prove the blob was really on disk before redaction.
       expect(readFileSync(path).includes(before)).toBe(true)
 
-      expect(t.redact(pid, [{ turnId: id, quote: 'struck-canary-text' }])).toEqual({ applied: 1, rejected: 0 })
+      expect(t.redact(pid, [{ turnId: id, quote: 'struck-canary-text' }])).toEqual({ applied: 1, rejected: 0, scrubbed: true })
 
       const after = (db.prepare('SELECT sealed FROM turns WHERE id = ?').get(id) as { sealed: Buffer }).sealed
       expect(after.equals(before)).toBe(false)
@@ -93,5 +94,103 @@ describe('Transcript', () => {
       db.close()
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('gives the same result for overlapping spans in either order', () => {
+    for (const order of [0, 1]) {
+      const { t, pid } = setup()
+      const id = t.append(pid, 'participant', 'alpha beta', 'warmup', 10)
+      const spans = [{ turnId: id, quote: 'beta' }, { turnId: id, quote: 'alpha beta' }]
+      expect(t.redact(pid, order ? spans.reverse() : spans)).toEqual({ applied: 2, rejected: 0, scrubbed: true })
+      expect(t.all(pid)[0]!.text).toBe('[struck]')
+    }
+  })
+
+  it('merges partially overlapping and adjacent ranges into one marker', () => {
+    const { t, pid } = setup()
+    const id = t.append(pid, 'participant', 'abcdef ghi', 'warmup', 10)
+    t.redact(pid, [{ turnId: id, quote: 'abcd' }, { turnId: id, quote: 'cdef' }, { turnId: id, quote: ' ' }, { turnId: id, quote: 'ghi' }])
+    expect(t.all(pid)[0]!.text).toBe('[struck]')
+  })
+
+  it('rejects the marker itself as a quote', () => {
+    const { t, pid } = setup()
+    const id = t.append(pid, 'participant', 'a [struck] b struck', 'warmup', 10)
+    expect(t.redact(pid, [{ turnId: id, quote: '[struck]' }])).toEqual({ applied: 0, rejected: 1, scrubbed: true })
+    expect(t.all(pid)[0]!.text).toBe('a [struck] b struck')
+  })
+
+  it('does not corrupt an earlier marker when a later quote is a substring of it', () => {
+    const { t, pid } = setup()
+    const id = t.append(pid, 'participant', 'x [struck] and secret', 'warmup', 10)
+    t.redact(pid, [{ turnId: id, quote: 'secret' }, { turnId: id, quote: 'struck' }])
+    expect(t.all(pid)[0]!.text).toBe('x [[struck]] and [struck]')
+  })
+
+  it('strikes the same quote in several turns', () => {
+    const { t, pid } = setup()
+    const a = t.append(pid, 'participant', 'Bob here', 'warmup', 10)
+    const b = t.append(pid, 'participant', 'and Bob there', 'warmup', 11)
+    expect(t.redact(pid, [{ turnId: a, quote: 'Bob' }, { turnId: b, quote: 'Bob' }])).toEqual({ applied: 2, rejected: 0, scrubbed: true })
+    expect(t.all(pid).map((x) => x.text)).toEqual(['[struck] here', 'and [struck] there'])
+  })
+
+  it('counts duplicate spans once', () => {
+    const { t, pid } = setup()
+    const id = t.append(pid, 'participant', 'one two', 'warmup', 10)
+    const dup = { turnId: id, quote: 'one' }
+    const bad = { turnId: id, quote: 'zzz' }
+    expect(t.redact(pid, [dup, { ...dup }, bad, { ...bad }])).toEqual({ applied: 1, rejected: 1, scrubbed: true })
+  })
+
+  it('runs VACUUM then a TRUNCATE checkpoint, in that order, after rewriting', () => {
+    const { t, pid, db } = setup()
+    const id = t.append(pid, 'participant', 'abc', 'warmup', 10)
+    const calls: string[] = []
+    const exec = db.exec.bind(db)
+    const pragma = db.pragma.bind(db)
+    vi.spyOn(db, 'exec').mockImplementation((sql: string) => (calls.push(sql), exec(sql)))
+    vi.spyOn(db, 'pragma').mockImplementation(((sql: string) => (calls.push(sql), pragma(sql))) as typeof db.pragma)
+    t.redact(pid, [{ turnId: id, quote: 'abc' }])
+    expect(calls).toEqual(['VACUUM', 'wal_checkpoint(TRUNCATE)'])
+  })
+
+  it('does not VACUUM when nothing was applied', () => {
+    const { t, pid, db } = setup()
+    const id = t.append(pid, 'participant', 'abc', 'warmup', 10)
+    const spy = vi.spyOn(db, 'exec')
+    t.redact(pid, [{ turnId: id, quote: 'zzz' }])
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('retries a busy checkpoint, then reports scrubbed false with a content-free event instead of throwing', () => {
+    const { t, pid, db } = setup()
+    const id = t.append(pid, 'participant', 'abc-canary', 'warmup', 10)
+    const pragma = vi.spyOn(db, 'pragma').mockImplementation((() => [{ busy: 1, log: 0, checkpointed: 0 }]) as unknown as typeof db.pragma)
+    let result: ReturnType<Transcript['redact']> | undefined
+    const out = captureStdout(() => {
+      result = t.redact(pid, [{ turnId: id, quote: 'abc-canary' }])
+    })
+    expect(result).toEqual({ applied: 1, rejected: 0, scrubbed: false })
+    expect(pragma).toHaveBeenCalledTimes(3)
+    expect(out).toContain('scrub_incomplete')
+    expect(out).not.toContain('canary')
+    pragma.mockRestore()
+    expect(t.all(pid)[0]!.text).toBe('[struck]')
+  })
+
+  it('succeeds when a busy checkpoint clears on retry', () => {
+    const { t, pid, db } = setup()
+    const id = t.append(pid, 'participant', 'abc', 'warmup', 10)
+    let n = 0
+    vi.spyOn(db, 'pragma').mockImplementation((() => [{ busy: n++ < 1 ? 1 : 0 }]) as unknown as typeof db.pragma)
+    expect(t.redact(pid, [{ turnId: id, quote: 'abc' }]).scrubbed).toBe(true)
+  })
+
+  it('refuses to run inside a transaction and rewrites nothing', () => {
+    const { t, pid, db } = setup()
+    const id = t.append(pid, 'participant', 'abc', 'warmup', 10)
+    expect(() => db.transaction(() => t.redact(pid, [{ turnId: id, quote: 'abc' }]))()).toThrow('redact must not run inside a transaction')
+    expect(t.all(pid)[0]!.text).toBe('abc')
   })
 })

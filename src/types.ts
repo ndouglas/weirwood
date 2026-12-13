@@ -25,6 +25,7 @@ export type EventName =
   | 'model_call'
   | 'chat_error'
   | 'discarded'
+  | 'scrub_incomplete'
 
 export type CapturedFields = {
   pDoom?: number | 'declined'

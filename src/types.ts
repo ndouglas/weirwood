@@ -37,6 +37,7 @@ export type EventName =
   | 'cursor_seeded'
   | 'closed_before_start'
   | 'persist_failed'
+  | 'web_error'
 
 export type CapturedFields = {
   pDoom?: number | 'declined'

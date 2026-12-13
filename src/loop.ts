@@ -18,6 +18,7 @@ import type Database from 'better-sqlite3'
 import type { Budget } from './budget.js'
 import type { Chat, ChatEvent } from './chat.js'
 import type { Keyring } from './crypto.js'
+import type { MetricsSink } from './metrics.js'
 import type { Effects, Engine } from './engine.js'
 import { graphemes } from './engine/text.js'
 import { COPY } from './guide/copy.js'
@@ -45,6 +46,8 @@ export type LoopDeps = {
   /** A fresh one-time URL for the participant (Task 11's Tokens). */
   linkFor: (pid: string, kind: LinkKind) => string
   clock?: () => number
+  /** Counters for /metrics (Task 11). */
+  metrics?: MetricsSink
 }
 
 export const TICK_MS = 5000
@@ -122,9 +125,9 @@ export class Loop {
     this.outbox.enqueue(pid, { text }, now)
   }
 
-  /** The one discard entry point (R5): delete everything, then best-effort leave the DM thread. */
+  /** The one discard entry point (R5): delete everything, send the farewell, then best-effort leave the DM thread. */
   discard(pid: string): Promise<void> {
-    return this.serial(() => this.discardNow(pid))
+    return this.serial(() => this.discardNow(pid, COPY.stopDone))
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -146,6 +149,7 @@ export class Loop {
       return // already gone
     }
     this.d.participants.discard(pid)
+    this.d.metrics?.discarded()
     this.retryAt.delete(pid)
     this.limited.delete(pid)
     this.sendFailing.delete(pid)
@@ -259,7 +263,8 @@ export class Loop {
         await this.discardNow(pid, COPY.stopDone)
         return true
       }
-      this.d.engine.apply(pid, this.resolve(pid, e), ids)
+      const applied = this.d.engine.apply(pid, this.resolve(pid, e), ids)
+      if (applied && ids.length > 0) this.d.metrics?.turn()
       return true
     } catch (err) {
       log.error('turn_failed', err, { pid: pidTag(pid) })

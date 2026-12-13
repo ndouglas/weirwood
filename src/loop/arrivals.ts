@@ -25,6 +25,7 @@ export type ArrivalDeps = {
   outbox: Outbox
   window: { opens: Date; closes: Date }
   copy: { aboutUrl: string; deleteBy: string }
+  metrics?: { started(): void }
   linkFor: (pid: string, kind: Extract<Outbound, { link: string }>['link']) => string
 }
 
@@ -171,6 +172,7 @@ export class Arrivals {
     }
     pass.arrived.add(convoId)
     await this.bestEffort(() => this.d.chat.accept(convoId))
+    this.d.metrics?.started()
     log.event('participant_started', { pid: pidTag(pid) })
   }
 }

@@ -1,0 +1,248 @@
+// The web side: /about, one-time intake and consent pages, healthz and metrics. No admin or transcript
+// routes exist. Tokens are in URLs, so every response is no-store with no referrer, and nothing here
+// logs a path. Server-side validation is authoritative: unknown fields or values are 400 and store
+// nothing. Slow loop work (kick, discard) is fired and not awaited.
+
+import type Database from 'better-sqlite3'
+import { Hono, type Context } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
+import type { Budget } from '../budget.js'
+import { COPY } from '../guide/copy.js'
+import { AGENT_ANSWER, choicesFor, HUMAN_ANSWER, INTAKE_AGENT, INTAKE_HUMAN, PREFER_NOT, SECTION_ORDER, type IntakeQuestion } from '../guide/guide.js'
+import { log } from '../log.js'
+import type { Metrics } from '../metrics.js'
+import type { Participants } from '../store/participants.js'
+import type { Tokens, TokenKind } from '../tokens.js'
+import type { IntakeAnswers, Section, Tier } from '../types.js'
+import {
+  aboutPage, approvePlaceholderPage, consentDonePage, consentPage, CSP, discardedPage, expiredPage, formatDate, intakeDonePage,
+  intakePage, invalidPage, MAX_TEXT, messagePage, notYetPage, TIER_ORDER,
+} from './pages.js'
+
+export type WebDeps = {
+  db: Database.Database
+  participants: Participants
+  tokens: Tokens
+  budget: Budget
+  metrics: Metrics
+  /** R6: callbacks into the Loop, not the Loop itself. */
+  kick: (pid: string) => Promise<void>
+  notify: (pid: string, text: string) => void
+  discard: (pid: string) => Promise<void>
+  deleteBy: Date
+  publishedAt: Date | null
+  clock?: () => number
+}
+
+type Body = Record<string, string | string[]>
+
+/** Fire and forget: never awaited in a handler, failures logged without content. */
+function fire(fn: () => Promise<void>): void {
+  const bad = (e: unknown) => log.error('web_error', e)
+  try {
+    void fn().catch(bad)
+  } catch (e) {
+    bad(e)
+  }
+}
+
+async function readBody(c: Context): Promise<Body | null> {
+  let raw: Record<string, unknown>
+  try {
+    raw = await c.req.parseBody({ all: true })
+  } catch {
+    return null
+  }
+  const out: Body = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string') out[k] = v
+    else if (Array.isArray(v) && v.every((x) => typeof x === 'string')) out[k] = v as string[]
+    else return null // a file, or anything else
+  }
+  return out
+}
+
+type Checked = { ok: true; answers: IntakeAnswers } | { ok: false; operator: boolean }
+
+/** Validate a posted form against the question definitions. Rejects unknown ids and values. */
+export function validateIntake(qs: IntakeQuestion[], body: Body): Checked {
+  const bad = { ok: false, operator: false } as const
+  const ids = new Set(qs.map((q) => q.id))
+  if (Object.keys(body).some((k) => !ids.has(k))) return bad
+  const agentForm = qs === INTAKE_AGENT
+  if (agentForm) {
+    const oc = body.operator_consent
+    const given = oc === undefined ? [] : Array.isArray(oc) ? oc : [oc]
+    if (given.length === 0) return { ok: false, operator: true }
+  }
+  const answers: IntakeAnswers = {}
+  for (const q of qs) {
+    const v = body[q.id]
+    const allowed = choicesFor(q)
+    const absent = v === undefined || (typeof v === 'string' && v === '') || (Array.isArray(v) && v.length === 0)
+    if (absent) {
+      if (q.required) return bad
+      answers[q.id] = PREFER_NOT
+      continue
+    }
+    switch (q.kind) {
+      case 'choice': {
+        if (typeof v !== 'string' || !allowed.includes(v)) return bad
+        answers[q.id] = v
+        break
+      }
+      case 'scale': {
+        if (typeof v !== 'string') return bad
+        if (v === PREFER_NOT && !q.required) {
+          answers[q.id] = v
+          break
+        }
+        if (!/^\d{1,3}$/.test(v)) return bad
+        const n = Number(v)
+        if (n < (q.min ?? 1) || n > (q.max ?? 5)) return bad
+        answers[q.id] = n
+        break
+      }
+      case 'multi': {
+        const vs = Array.isArray(v) ? v : [v]
+        if (new Set(vs).size !== vs.length || vs.some((x) => !allowed.includes(x))) return bad
+        if (vs.includes(PREFER_NOT) && vs.length > 1) return bad
+        answers[q.id] = vs
+        break
+      }
+      case 'text': {
+        if (typeof v !== 'string' || v.length > MAX_TEXT) return bad
+        answers[q.id] = v.trim() === '' ? PREFER_NOT : v.trim()
+        break
+      }
+    }
+  }
+  return { ok: true, answers }
+}
+
+const INTERVIEWING = new Set<Section>(SECTION_ORDER)
+const html = (c: Context, body: string, status: 200 | 400 | 404 | 409 | 410 = 200) => c.html(body, status)
+
+export function buildApp(deps: WebDeps): Hono {
+  const app = new Hono()
+  const now = () => (deps.clock ?? Date.now)()
+
+  app.use('*', async (c, next) => {
+    await next()
+    c.header('Cache-Control', 'no-store')
+    c.header('Referrer-Policy', 'no-referrer')
+    c.header('X-Robots-Tag', 'noindex, nofollow')
+    c.header('Content-Security-Policy', CSP)
+    c.header('X-Content-Type-Options', 'nosniff')
+  })
+  app.use('*', bodyLimit({ maxSize: 32 * 1024, onError: (c) => c.text('Too large', 413) }))
+
+  const expired = (c: Context) => html(c, expiredPage(), 410)
+
+  /** The participant a live token names, with the page to show instead if it can't be used now. */
+  const lookup = (c: Context, kind: TokenKind, allowed: (s: Section) => boolean): { pid: string } | { page: Response } => {
+    const pid = deps.tokens.peek(c.req.param('t') ?? '', kind, now())
+    if (!pid) return { page: expired(c) }
+    let section: Section
+    try {
+      section = deps.participants.get(pid).section
+    } catch {
+      return { page: expired(c) }
+    }
+    if (allowed(section)) return { pid }
+    // Before the step the token is for: "not yet". After it: expired. Either way nothing changes.
+    const early = kind === 'consent' ? section === 'awaiting_intake' || INTERVIEWING.has(section) : false
+    return { page: early ? html(c, notYetPage(), 409) : expired(c) }
+  }
+
+  app.get('/about', (c) => c.html(aboutPage(deps.deleteBy, deps.publishedAt)))
+  app.get('/healthz', (c) => c.text('ok'))
+  app.get('/metrics', (c) => c.text(deps.metrics.render(deps.db, deps.budget, now()), 200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }))
+
+  // ---- intake ----
+  const intakeOpen = (s: Section) => s === 'awaiting_intake'
+
+  app.get('/intake/:t', (c) => {
+    const r = lookup(c, 'intake', intakeOpen)
+    return 'page' in r ? r.page : c.html(intakePage(c.req.query('as') === 'agent'))
+  })
+
+  app.post('/intake/:t', async (c) => {
+    const r = lookup(c, 'intake', intakeOpen)
+    if ('page' in r) return r.page
+    const body = await readBody(c)
+    if (!body) return html(c, invalidPage(), 400)
+    const agent = body.is_agent === AGENT_ANSWER
+    if (!agent && body.is_agent !== HUMAN_ANSWER) return html(c, invalidPage(), 400)
+    const checked = validateIntake(agent ? INTAKE_AGENT : INTAKE_HUMAN, body)
+    if (!checked.ok) return html(c, checked.operator ? messagePage('Operator needed', COPY.agentNeedsOperator) : invalidPage(), 400)
+    // Consume the token and write in one transaction: a second POST finds no token.
+    const ok = deps.db.transaction(() => {
+      const pid = deps.tokens.redeem(c.req.param('t') ?? '', 'intake', now())
+      if (pid !== r.pid || deps.participants.get(pid).section !== 'awaiting_intake') return false
+      deps.participants.setIntake(pid, checked.answers, agent)
+      deps.participants.setSection(pid, 'warmup')
+      deps.participants.touch(pid, now())
+      return true
+    })()
+    if (!ok) return expired(c)
+    fire(() => deps.kick(r.pid))
+    return c.html(intakeDonePage())
+  })
+
+  // ---- consent ----
+  // Open at awaiting_consent, and at done so "change" (which issues a consent link) works until publication.
+  const consentOpen = (s: Section) => s === 'awaiting_consent' || (s === 'done' && (deps.publishedAt === null || now() < deps.publishedAt.getTime()))
+
+  app.get('/consent/:t', (c) => {
+    const r = lookup(c, 'consent', consentOpen)
+    return 'page' in r ? r.page : c.html(consentPage())
+  })
+
+  app.post('/consent/:t', async (c) => {
+    const r = lookup(c, 'consent', consentOpen)
+    if ('page' in r) return r.page
+    const body = await readBody(c)
+    if (!body || Object.keys(body).some((k) => k !== 'tier' && k !== 'credit')) return html(c, invalidPage(), 400)
+    const tier = body.tier
+    const credit = body.credit
+    if (typeof tier !== 'string' || !TIER_ORDER.includes(tier as Tier)) return html(c, invalidPage(), 400)
+    if (credit !== undefined && credit !== '1') return html(c, invalidPage(), 400)
+    if (credit === '1' && tier !== 'idgaf') return html(c, messagePage("That didn't work", 'Credit by handle is only available with "Whatever you want". Nothing was saved. Go back and untick it, or pick that choice.'), 400)
+    const t = tier as Tier
+
+    const ok = deps.db.transaction(() => {
+      const pid = deps.tokens.redeem(c.req.param('t') ?? '', 'consent', now())
+      if (pid !== r.pid || !consentOpen(deps.participants.get(pid).section)) return false
+      if (t === 'discard') return true // deleted below, through the loop's one discard path
+      deps.participants.setTier(pid, t, credit === '1')
+      deps.participants.setSection(pid, 'done')
+      // Inside the transaction: if the goodbye can't be queued, the choice isn't recorded and the link still works.
+      deps.notify(
+        pid,
+        COPY.goodbye(t, {
+          deleteBy: formatDate(deps.deleteBy),
+          changeUntil: deps.publishedAt ? formatDate(deps.publishedAt) : undefined,
+          credit: credit === '1',
+        }),
+      )
+      return true
+    })()
+    if (!ok) return expired(c)
+    if (t === 'discard') {
+      fire(() => deps.discard(r.pid))
+      return c.html(discardedPage())
+    }
+    return c.html(consentDonePage(t))
+  })
+
+  // ---- approve (Task 14 fills the body) ----
+  app.on(['GET', 'POST'], '/approve/:t', (c) => (deps.tokens.peek(c.req.param('t') ?? '', 'approve', now()) ? c.html(approvePlaceholderPage()) : expired(c)))
+
+  app.notFound((c) => c.text('Not found', 404))
+  app.onError((e, c) => {
+    log.error('web_error', e)
+    return c.text('Something went wrong', 500)
+  })
+  return app
+}

@@ -176,11 +176,11 @@ Nathan therefore reads raw words only from tier 5 and 6 participants, and only a
 *Estimate,* from Claude Opus 5.5 list prices ($4 in / $20 out per MTok; cache reads $0.20; cache writes 1.25× at the 5-minute TTL, 2× at 1 hour). Assumptions: a 5k-token prompt prefix, a few hundred tokens of reply and thinking per turn, a 1-hour cache, and roughly one turn in five arriving after the cache expired. That gives about $0.02–0.06 a turn, so roughly $1–3 for a typical interview and $5–8 for one that runs for hours. Builder: replace this with measured `usage` from the dry run.
 
 - **Model:** Claude Opus 5.5 at medium effort. Downgrading is Nathan's call, not the builder's.
-- **Total budget:** $300 for the month. The service closes to new interviews at 85% and lets interviews already under way finish.
-- **Daily cap:** $25. Past it, new turns wait until the next day and the bot sends a polite "back tomorrow".
+- **Total budget:** $250 for the run. The service closes to new interviews at 85% and lets interviews already under way finish.
+- **Daily cap:** $60, because responses will bunch up around the announcement. Past it, new turns wait until the next day and the bot sends a polite "back tomorrow".
 - **Per-participant ceiling:** about $10 for a human and $4 for an agent. At 60% the interviewer is told, through a mid-conversation system message, to start wrapping up. At the ceiling, code moves the participant on to strike-that and consent. Nobody gets cut off without the consent step.
 - **Rate limits:** at most about 30 turns an hour per participant. Inbound text is already bounded by the DM length limit. Replies that arrive while a turn is in flight are batched into one turn.
-- **Concurrency:** at most about 20 interviews active at once. Others get a "you're in the queue" DM and start when a slot frees.
+- **Concurrency:** at most about 20 interviews active at once. Others get a "you're in the queue" DM with their place in line and start when a slot frees. Launch day is when the queue matters most. A participant idle for 48 hours gives up their slot and resumes from where they left off when one frees.
 - **Sybil and abuse gate:** the account must be at least 30 days old with some posting history. That stops throwaway accounts from using the bot as free Claude. One interview per account.
 - **Staying on topic:** the interviewer keeps to the study, and a request for general help gets a friendly redirect. The per-participant ceiling bounds the worst case.
 - **Bot-to-bot loops:** the agent ceiling, the turn rate limit, and a check that stops replying when two consecutive inbound messages repeat themselves.
@@ -205,7 +205,7 @@ Nathan therefore reads raw words only from tier 5 and 6 participants, and only a
 ## 12. Lifecycle
 
 1. Build and test, including a full dry run by Nathan as participant zero (his own transcript is then discarded or kept by his own choice).
-2. Announce; the interview window is open for one month (Nathan, 2026-12-13).
+2. Announce; the interview window is open for one week (Nathan, 2026-12-13: "Most people who are going to respond will respond in that time"). Interviews started before the window closes may finish over the following few days. A later run is a separate study, with its own announcement, consent and deletion; nothing carries over.
 3. Close: no new interviews; in-progress participants get a final nudge and a consent link.
 4. Sealed analysis Job.
 5. Approval round (tier 4 quotes, tier 5 transcripts).
@@ -215,7 +215,7 @@ Nathan therefore reads raw words only from tier 5 and 6 participants, and only a
 
 ## 13. Who decided what
 
-**Nathan decided:** the study and its focus (outlook, consciousness and ethics, edgy takes, plus the wonder/yikes question); a ~20-question intake plus a deep interview; Bluesky DMs; goldentooth; consent chosen at the end from a menu, including "discard" and "idgaf"; the ability to retract things said; complete openness about what happens to data; nobody, him included, sees anything before consent; delete everything after the report; approach A; interview AI agents too; a one-month window.
+**Nathan decided:** the study and its focus (outlook, consciousness and ethics, edgy takes, plus the wonder/yikes question); a ~20-question intake plus a deep interview; Bluesky DMs; goldentooth; consent chosen at the end from a menu, including "discard" and "idgaf"; the ability to retract things said; complete openness about what happens to data; nobody, him included, sees anything before consent; delete everything after the report; approach A; interview AI agents too; a one-week window, with any later run being a separate study.
 
 **Claude's calls, agreed in conversation:** the section order; the "most like to be wrong about" and "good outcome" questions; the GRH proof as the shared stimulus; the provocation deck dealt at random; the interviewer's manner; a reminder before the edgy section; intake on a web page; the specific tier list; no cell under 5.
 

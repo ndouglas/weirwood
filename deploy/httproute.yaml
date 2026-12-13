@@ -1,4 +1,5 @@
-# Participant-facing paths only, web port only. /metrics is not routed (and the public app answers
+# Participant-facing paths only (no /healthz, no /metrics), web port only. The hostname MUST match PUBLIC_URL
+# in configmap.yaml: the DM links are built from it. /metrics is not routed (and the public app answers
 # 404 for it anyway). goldentooth fronts apps with Gateway API (see apps/wiz6/httproute.yaml), not an
 # Ingress controller, so this is an HTTPRoute; set the hostname to match PUBLIC_URL.
 # The single-use tokens are in the URLs: /intake/<t>, /consent/<t>, /approve/<t>.
@@ -17,7 +18,6 @@ spec:
   rules:
     - matches:
         - path: { type: Exact, value: /about }
-        - path: { type: Exact, value: /healthz }
         - path: { type: PathPrefix, value: /intake/ }
         - path: { type: PathPrefix, value: /consent/ }
         - path: { type: PathPrefix, value: /approve/ }

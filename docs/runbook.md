@@ -19,6 +19,18 @@ NS=weirwood
 img() { kubectl -n $NS get deploy weirwood -o jsonpath='{.spec.template.spec.containers[0].image}'; }
 # Create a Job from deploy/jobs/<name>.yaml and print its name.
 runjob() { sed "s#IMAGE_PLACEHOLDER#$(img)#" deploy/jobs/$1.yaml | kubectl create -f - -o name; }
+# Wait until a Job has succeeded OR failed (kubectl wait --for=condition=complete would hang on failure).
+# Prints the outcome; the Job's exit status is also in its logs.
+waitjob() {
+  until [ -n "$(kubectl -n $NS get $1 -o jsonpath='{.status.succeeded}{.status.failed}')" ]; do sleep 10; done
+  kubectl -n $NS get $1 -o jsonpath='succeeded={.status.succeeded} failed={.status.failed}{"\n"}'
+}
+```
+
+The cluster counters in `/metrics` (`turns_total`, `participants_started_total`, `discards_total`, consent counts) are
+in memory and reset to 0 whenever the pod restarts or is scaled. `spend_usd_total`, `spend_usd_today`,
+`active_interviews` and `queued_interviews` come from the database and survive restarts.
+```sh
 ```
 
 ## 1. Accounts and keys
@@ -40,7 +52,7 @@ runjob() { sed "s#IMAGE_PLACEHOLDER#$(img)#" deploy/jobs/$1.yaml | kubectl creat
 In `~/Projects/goldentooth/gitops`:
 
 1. Create `apps/weirwood/` containing `deploy/*.yaml` (namespace, pvc, configmap, deployment, service,
-   servicemonitor, ingress, prometheusrule, kustomization) plus the encrypted `secret.sops.yaml` (add it to
+   servicemonitor, httproute, prometheusrule, kustomization) plus the encrypted `secret.sops.yaml` (add it to
    the kustomization's `resources`) and `deploy/flux/image-automation.yaml`. Leave `deploy/jobs/` out.
 2. Copy `deploy/flux/weirwood.yaml` to `apps/weirwood.yaml` and add `weirwood.yaml` to `apps/kustomization.yaml`.
 3. Edit `configmap.yaml`: `PUBLIC_URL`, `BOT_HANDLE`, the dates (see step 5), `DELETE_BY`. Edit the route's
@@ -87,21 +99,27 @@ never hit the live API).
    (`kubectl -n weirwood rollout status deploy/weirwood`, `kubectl -n weirwood get pods`).
 2. From your own Bluesky account (30 days old, 10 or more posts), DM the bot. Open the intake link, answer, and do the whole
    interview including strike and consent. Choose `paraphrase` or higher (a `discard` leaves nothing to analyze).
-3. **Interview schema smoke test.** `kubectl -n weirwood logs deploy/weirwood | grep -E '"event":"(turn_sent|turn_failed|chat_error|persist_failed)"'`.
+   Dry-run spend counts toward the $300 total and the $100 daily cap: it is real money and stays in the ledger.
+3. **Before any restart or scale-down**, `kubectl -n weirwood port-forward deploy/weirwood 9464:9464` and record from
+   `curl localhost:9464/metrics`: `turns_total`, `participants_started_total`, `spend_usd_total`, `active_interviews`.
+   `turns_total` and the other `_total` counters are in memory and reset to 0 on any restart or scale; do the cost
+   measurement inside this one pod's lifetime. Cross-check by counting `turn_sent` lines in the same pod's logs.
+4. **Interview schema smoke test.** `kubectl -n weirwood logs deploy/weirwood | grep -E '"event":"(turn_sent|turn_failed|chat_error|persist_failed)"'`.
    Every participant turn must produce `turn_sent`. Any `turn_failed` with `"code":400` means the API rejected the
    request or the structured-output schema; `401`/`403` is the key or workspace; `429`/`5xx` is transient. A
    participant-visible `modelGlitch` or `modelRefusal` reply is the user-facing symptom. Only the error class and code are logged.
-4. After `GRACE_ENDS` passes (wait it out), scale to 0 and run analysis (same commands as step 6):
-   `kubectl -n $NS scale deploy/weirwood --replicas=0`, wait for the pod to be gone, `runjob analyze`, then
-   `kubectl -n $NS logs job/<name>`. **Analysis schema smoke test:** expect `analysis_done` for your row and an
-   `analysis_run` summary with `failed: 0`. `analysis_failed` with `"code":400` is a schema rejection; stop and fix it before launch.
-5. Measure cost: scale up again and `port-forward` to the metrics port. `spend_usd_total` divided by `turns_total`
-   is the measured cost per turn (plus the analysis share); compare it with the spec's estimate. If it is well above, the
-   $300 / 20-slot plan needs revisiting before launch.
-6. Clean up participant zero without wiping the spend ledger: DM the bot `stop` and confirm. (Do **not** run `purge`
-   for this: it deletes the whole database, including the ledger, so the real run would start with a false $0.) Check the
-   discard: `turns_total` stays, `active_interviews` drops, `discards_total` increments.
-7. Restore the real dates in `configmap.yaml` (step 5), push, and wait for the pod to restart.
+5. **Cost per turn, measured before analysis:** (`spend_usd_total` from step 3) divided by (`turns_total` from step 3), compared
+   with the spec's estimate. `spend_usd_total` includes analysis spend once `analyze` has run, so do not measure after it.
+   If it is well above the estimate, the $300 / 20-slot plan needs revisiting before launch.
+6. After `GRACE_ENDS` passes, scale to 0 and run analysis (commands as in step 6 below):
+   `kubectl -n $NS scale deploy/weirwood --replicas=0`, wait for the pod to be gone, `J=$(runjob analyze); waitjob $J`,
+   `kubectl -n $NS logs $J`. **Analysis schema smoke test:** expect `analysis_done` for your row and an `analysis_run`
+   summary with `failed: 0`. `analysis_failed` with `"code":400` is a schema rejection; stop and fix it before launch.
+7. Clean up participant zero without wiping the spend ledger: scale serve back up, DM the bot `stop` and confirm. (Do **not**
+   run `purge` for this: it deletes the whole database, including the ledger, so the real run would start with a false $0.)
+   Check the discard: `active_interviews` is 0 (it comes from the database), and the DM thread is gone from your Bluesky
+   chat list (the bot leaves it). The in-memory `discards_total` is only meaningful in the same pod lifetime.
+8. Restore the real dates in `configmap.yaml` (step 5), push, and wait for the pod to restart.
 
 ## 5. Launch
 
@@ -118,7 +136,18 @@ close on their own at 85% of the budget. Alerts fire at $150, $225, $270 total a
 
 ## 6. Close
 
-Wait until **`GRACE_ENDS` + 3 days** (the unconsented-discard cutoff has then passed). Analysis only runs after `GRACE_ENDS`.
+Wait until **`GRACE_ENDS` + 3 days + 1 hour**. Serve's hourly lifecycle pass is what discards participants who never chose a
+consent tier (the `unconsented_discard` event), so it must have run after the 3-day cutoff **before** you scale serve down.
+Analysis only runs after `GRACE_ENDS`. Confirm first, with serve still up:
+
+```sh
+kubectl -n $NS logs deploy/weirwood --since=2h | grep -c unconsented_discard   # events appear only if there were any to discard
+kubectl -n $NS port-forward deploy/weirwood 9464:9464 &   # then:
+curl -s localhost:9464/metrics | grep -E '^(active|queued)_interviews'          # both must be 0
+```
+
+If either is not 0, or you are unsure the pass ran after the cutoff, force one: `kubectl -n $NS rollout restart deploy/weirwood`
+(serve runs a lifecycle pass on start), wait for it to be Ready, and re-check. Only then continue.
 
 ```sh
 # 1. Stop serve. Wait for the pod to be gone: only then is the database quiescent.
@@ -126,13 +155,14 @@ kubectl -n $NS scale deploy/weirwood --replicas=0
 kubectl -n $NS wait --for=delete pod -l app=weirwood --timeout=120s
 ```
 
-A graceful stop clears serve's heartbeat. If the pod was killed hard (OOM, node loss), the heartbeat can look fresh for up to
-2 minutes and `analyze` and `purge` refuse (exit 1, "serve is running", nothing changed); wait 2 minutes and re-run.
+A graceful stop clears serve's heartbeat. Only `serve` (at start) and `purge` check the heartbeat; `analyze` does not, so scaling to 0
+first is a convention that keeps one writer, not a guard. If the pod was killed hard (OOM, node loss), the heartbeat can look
+fresh for up to 2 minutes and `purge` (and a new `serve`) refuse (exit 1, "serve is running", nothing changed); wait 2 minutes and re-run.
 
 ```sh
 # 2. Sealed analysis (spends API money; stops at the daily cap or total minus $2).
 J=$(runjob analyze)            # prints job.batch/weirwood-analyze-xxxxx
-kubectl -n $NS wait --for=condition=complete --timeout=6h $J
+waitjob $J
 kubectl -n $NS logs $J         # expect analysis_run with failed 0
 ```
 
@@ -146,7 +176,7 @@ kubectl -n $NS rollout status deploy/weirwood
 
 # 4. Queue quote/transcript approval requests. Needs serve up; serve sends them.
 J=$(runjob approve-round)
-kubectl -n $NS wait --for=condition=complete --timeout=15m $J
+waitjob $J
 kubectl -n $NS logs $J         # approval_round with sent and failed counts
 ```
 
@@ -184,7 +214,7 @@ kubectl -n $NS delete job -l weirwood-job=export --ignore-not-found   # frees th
 
 # 2. Leave every DM, delete every row and the database files.
 J=$(runjob purge)
-kubectl -n $NS wait --for=condition=complete --timeout=30m $J || kubectl -n $NS logs $J
+waitjob $J
 kubectl -n $NS logs $J         # expect purged
 ```
 
@@ -193,7 +223,7 @@ is lost: run the recovery job, then purge again.
 
 ```sh
 J=$(runjob leave-all)          # leaves every DM Bluesky lists for the bot; needs no database
-kubectl -n $NS wait --for=condition=complete --timeout=30m $J
+waitjob $J
 kubectl -n $NS logs $J         # left_all with leaveFailed 0
 J=$(runjob purge)              # repeat as above
 ```

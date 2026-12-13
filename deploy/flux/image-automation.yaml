@@ -1,7 +1,6 @@
 # Copy into goldentooth gitops: apps/weirwood/ (same pattern as apps/newcombot/image-*.yaml).
 # The Deployment's image line carries the `$imagepolicy` marker the update automation rewrites.
-# The repository is public-or-private: if the GHCR package is private, add secretRef: ghcr-pull-secret here
-# and imagePullSecrets to the Deployment (as newcombot does).
+# GHCR package is private by default: the secretRef below and the Deployment's imagePullSecrets use ghcr-pull-secret.
 ---
 apiVersion: image.toolkit.fluxcd.io/v1beta2
 kind: ImageRepository
@@ -11,6 +10,8 @@ metadata:
 spec:
   image: ghcr.io/ndouglas/weirwood
   interval: 1m
+  secretRef:
+    name: ghcr-pull-secret
 ---
 apiVersion: image.toolkit.fluxcd.io/v1beta2
 kind: ImagePolicy

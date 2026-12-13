@@ -22,6 +22,8 @@ spec:
         runAsGroup: 1000
         fsGroup: 1000
         seccompProfile: { type: RuntimeDefault }
+      imagePullSecrets:
+        - name: ghcr-pull-secret
       containers:
         - name: weirwood
           # Replace IMAGE_PLACEHOLDER with the Deployment's image (runbook shows the sed).

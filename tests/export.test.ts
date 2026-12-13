@@ -92,13 +92,16 @@ beforeEach(() => {
 afterEach(() => stdout.mockRestore())
 
 describe('runExport: consent filtering', () => {
-  it("a paraphrase participant's entry has no quotes or transcript keys, even with approvals in the row", async () => {
+  it('a paraphrase participant contributes no quotes or transcript, even with approvals in the row', async () => {
     const s = setup()
     s.add({ tier: 'paraphrase', d: coded({ approved: { quotes: [0, 1], transcript: true } }) })
-    const [e] = (await s.exp()).bundle.participants
-    expect(e).not.toHaveProperty('quotes')
-    expect(e).not.toHaveProperty('transcript')
-    expect(e).not.toHaveProperty('credit')
+    const { bundle, raw } = await s.exp()
+    const [e] = bundle.participants
+    expect(Object.keys(e!).sort()).toEqual(['consciousness', 'fields', 'isAgent', 'paraphrases', 'rid', 'themes', 'tier', 'wonderYikes'])
+    expect(bundle.quotes).toEqual([])
+    expect(bundle.transcripts).toEqual([])
+    expect(raw).not.toContain('candidate quote')
+    expect(raw).not.toContain('P: hello')
     expect(e!.paraphrases).toEqual(['a paraphrase'])
     expect(e!.themes).toEqual(['theme one'])
     expect(e!.wonderYikes).toBe('wonder')
@@ -110,12 +113,10 @@ describe('runExport: consent filtering', () => {
     s.add({ tier: 'quotes', d: coded({ approved: { quotes: [1], transcript: false } }) })
     s.add({ tier: 'quotes', d: coded() }) // never approved
     const { bundle, raw } = await s.exp()
-    const withQuotes = bundle.participants.filter((p) => 'quotes' in p)
-    expect(withQuotes).toHaveLength(1)
-    expect(withQuotes[0]!.quotes).toEqual(['the second candidate quote, long enough'])
+    expect(bundle.quotes).toEqual(['the second candidate quote, long enough'])
     expect(raw).not.toContain('the first candidate quote')
     // A quotes-tier participant never ships a transcript, approved or not.
-    expect(bundle.participants.some((p) => 'transcript' in p)).toBe(false)
+    expect(bundle.transcripts).toEqual([])
   })
 
   it('transcripts (transcript and idgaf) ship only when approved; an empty approval leaves no quotes key', async () => {
@@ -124,20 +125,19 @@ describe('runExport: consent filtering', () => {
     s.add({ tier: 'idgaf', d: coded({ anonymizedTranscript: 'P: unapproved idgaf words' }) })
     s.add({ tier: 'idgaf', d: coded({ anonymizedTranscript: 'P: declined words', approved: { quotes: [0], transcript: false } }) })
     const { bundle, raw } = await s.exp()
-    expect(bundle.participants.filter((p) => 'transcript' in p).map((p) => p.transcript)).toEqual(['P: approved words'])
+    expect(bundle.transcripts).toEqual(['P: approved words'])
     expect(raw).not.toContain('unapproved idgaf words')
     expect(raw).not.toContain('declined words')
-    expect(bundle.participants.filter((p) => 'quotes' in p)).toHaveLength(1)
+    expect(bundle.quotes).toEqual(['the first candidate quote, long enough'])
   })
 
-  it('numbers participants carry intake bands and captured fields but nothing derived', async () => {
+  it('numbers participants carry captured fields but nothing derived', async () => {
     const s = setup()
     s.add({ tier: 'numbers', fields: { pDoom: 0.5, stimulusWonderYikes: 6 } })
     const [e] = (await s.exp()).bundle.participants
     expect(e!.fields).toEqual({ pDoom: 0.5, stimulusWonderYikes: 6 })
-    expect(e!.intake.age).toBe('18–29')
     expect(e!.isAgent).toBe(false)
-    for (const k of ['themes', 'paraphrases', 'consciousness', 'wonderYikes', 'quotes', 'transcript']) expect(e).not.toHaveProperty(k)
+    expect(Object.keys(e!).sort()).toEqual(['fields', 'isAgent', 'rid', 'tier'])
   })
 
   it('a paraphrase+ participant without a coded row is exported with numbers only and counted', async () => {
@@ -155,9 +155,12 @@ describe('runExport: consent filtering', () => {
     const { bundle, raw } = await s.exp()
     expect(raw).not.toContain(CANARY)
     expect(raw).not.toContain('op.example.com')
-    const agent = bundle.participants.find((p) => p.isAgent)!
-    expect(agent.intake).toEqual({ wonder_yikes_baseline: 3, simcluster_centrality: PREFER_NOT })
-    for (const p of bundle.participants) for (const k of ['explains', 'is_agent', 'operator_consent', 'model', 'harness']) expect(p.intake).not.toHaveProperty(k)
+    for (const k of ['explains', 'is_agent', 'operator_consent', 'model', 'harness', 'operator_handle']) {
+      expect(bundle.crosstabs.human).not.toHaveProperty(k)
+      expect(bundle.crosstabs.agent).not.toHaveProperty(k)
+    }
+    expect(Object.keys(bundle.crosstabs.agent).sort()).toEqual(['simcluster_centrality', 'wonder_yikes_baseline'])
+    expect(bundle.crosstabs.agent.simcluster_centrality!.wrongAbout![PREFER_NOT]!.doom).toBe('<5')
   })
 
   it('skips discarded, undecided and pending-discard participants', async () => {
@@ -197,11 +200,60 @@ describe('runExport: identity and re-identification', () => {
     s.add({ tier: 'idgaf', credit: true, did: 'did:plc:credfail' })
     s.add({ tier: 'idgaf', credit: false, did: 'did:plc:nocredit' })
     const { bundle, stats } = await s.exp()
-    expect(bundle.participants.filter((p) => 'credit' in p).map((p) => p.credit)).toEqual(['friend.example.com'])
+    expect(bundle.credits).toEqual(['friend.example.com'])
+    for (const p of bundle.participants) expect(p).not.toHaveProperty('credit')
     expect(stats.creditFailed).toBe(1)
     expect(s.fetched).toHaveLength(2)
     expect(s.fetched[0]).toMatch(/^https:\/\/public\.api\.bsky\.app\/xrpc\/app\.bsky\.actor\.getProfile\?actor=did%3Aplc%3Acred/)
     expect(logged()).not.toMatch(/did:|friend\.example|credok|credfail/)
+  })
+
+  it('(R22) rows carry no intake; quotes, transcripts and credits are unlinked lists', async () => {
+    const s = setup()
+    s.add({ tier: 'idgaf', credit: true, did: 'did:plc:credok', d: coded({ approved: { quotes: [0, 1], transcript: true } }) })
+    s.add({ tier: 'transcript', d: coded({ anonymizedTranscript: 'P: second', approved: { quotes: [1], transcript: true } }) })
+    s.add({ tier: 'numbers' })
+    const { bundle } = await s.exp()
+    const intakeIds = INTAKE_HUMAN.map((q) => q.id)
+    for (const p of bundle.participants) {
+      expect(p).not.toHaveProperty('intake')
+      for (const k of intakeIds) expect(p).not.toHaveProperty(k)
+      for (const k of ['quotes', 'transcript', 'credit']) expect(p).not.toHaveProperty(k)
+    }
+    // No intake answer appears outside the crosstabs.
+    const { crosstabs: _c, ...rest } = bundle
+    expect(JSON.stringify(rest)).not.toMatch(/18–29|Africa|Rationalist|Software/)
+    expect(bundle.quotes).toHaveLength(3)
+    for (const q of bundle.quotes) expect(typeof q).toBe('string') // a bare string: no rid, no tier
+    expect([...bundle.transcripts].sort()).toEqual(['P: hello\nI: hi', 'P: second'])
+    for (const t of bundle.transcripts) expect(typeof t).toBe('string')
+    expect(bundle.credits).toEqual(['friend.example.com'])
+  })
+
+  it('credits are sorted alphabetically', async () => {
+    const s = setup()
+    const handles: Record<string, string> = { 'did:plc:credok1': 'zed.example.com', 'did:plc:credok2': 'amy.example.com', 'did:plc:credok3': 'mo.example.com' }
+    for (const did of Object.keys(handles)) s.add({ tier: 'idgaf', credit: true, did })
+    const fetchJson: FetchJson = async <T>(url: string) => {
+      const did = decodeURIComponent(url.split('actor=')[1]!)
+      return { did, handle: handles[did] } as T
+    }
+    const out = join(s.dir, 'b2.json')
+    await runExport({ db: s.db, participants: s.participants, derived: s.derived, now: () => NOW, fetchJson }, out)
+    expect((JSON.parse(readFileSync(out, 'utf8')) as Bundle).credits).toEqual(['amy.example.com', 'mo.example.com', 'zed.example.com'])
+  })
+
+  it('crosstabs include intake × wonderYikes, from coded rows only', async () => {
+    const s = setup()
+    for (let i = 0; i < 5; i++) s.add({ tier: 'paraphrase', d: coded({ wonderYikes: 'yikes' }) })
+    for (let i = 0; i < 6; i++) s.add({ tier: 'numbers', d: { ...coded({ wonderYikes: 'unclear' }), coded: false } }) // uncoded rows never count
+    for (let i = 0; i < 6; i++) s.add({ tier: 'quotes', d: null })
+    const { bundle } = await s.exp()
+    const wy = bundle.crosstabs.human.age!.wonderYikes!
+    expect(wy['18–29']!.yikes).toBe(5)
+    expect(wy['18–29']!.unclear).toBe('<5')
+    expect(Object.keys(wy['18–29']!).sort()).toEqual(['mixed', 'neither', 'unclear', 'wonder', 'yikes'])
+    expect(bundle.crosstabs.human.age!.pDoom!['18–29']!['10–49%']).toBe(17)
   })
 
   it('a crosstab cell with 3 people renders "<5"; 5 people render the count; empty cells too are "<5"', async () => {

@@ -1,19 +1,19 @@
 // The export (spec §9): the consent-filtered bundle Nathan works from, and the only thing he reads.
 //
-// Per participant, by tier (each tier includes the ones below it):
-//   numbers     intake bands and captured fields
-//   paraphrase  + themes, wonder/yikes, consciousness, paraphrases (coded rows only, R21)
-//   quotes      + the quotes they approved
-//   transcript  + their anonymized transcript, if they approved it (idgaf too: R21)
-//   idgaf       + credit by handle, if they asked
-// Raw words appear only where the participant approved them; anything unapproved is an absent key.
-// Intake goes out as bands only: free-text answers ("explains", an agent's model, harness and
-// operator handle) are raw words nobody approved, so they never leave. No DID, participant id,
-// convo id or timestamp finer than a date is written; each entry gets a fresh random `rid` per
-// export, and entries are shuffled so their order says nothing about when people took part.
-//
-// Crosstabs count every intake question against every captured field, humans and agents apart
-// (agents are never mixed into human numbers). Every cell under 5, zero included, is "<5".
+// Shape (R22, following spec §10's re-identification guards; each tier includes the ones below it):
+//   participants[]  one row each: rid, isAgent, tier, captured fields (numbers+), and the
+//                   paraphrase-tier fields themes, wonderYikes, consciousness, paraphrases
+//                   (paraphrase+, coded rows only: R21). NO intake: demographics never sit next to
+//                   anyone's words or numbers.
+//   quotes[]        approved quotes (quotes+), unlinked: no rid, no tier, shuffled
+//   transcripts[]   approved anonymized transcripts (transcript and idgaf: R21), unlinked, shuffled
+//   credits[]       handles of idgaf participants who asked for credit, sorted, unlinked
+//   crosstabs       the only place intake appears: every intake band × captured field and
+//                   × wonderYikes, humans and agents apart. Every cell under 5, zero included, is "<5".
+// Raw words appear only where the participant approved them. Free-text intake answers ("explains",
+// an agent's model, harness and operator handle) are raw words nobody approved, so they never leave.
+// No DID, participant id, convo id or timestamp finer than a date is written; each row gets a fresh
+// random `rid` per export, and every list is shuffled so order says nothing about enrolment.
 
 import type Database from 'better-sqlite3'
 import { randomBytes, randomInt } from 'node:crypto'
@@ -44,22 +44,24 @@ export type BundleEntry = {
   rid: string
   isAgent: boolean
   tier: Exclude<Tier, 'discard'>
-  intake: IntakeAnswers
   fields: CapturedFields
   themes?: string[]
   wonderYikes?: Derived['wonderYikes']
   consciousness?: string
   paraphrases?: string[]
-  quotes?: string[]
-  transcript?: string
-  credit?: string
 }
 
 export type Bundle = {
   meta: { exportedAt: string; n: number; nAgents: number }
   participants: BundleEntry[]
+  quotes: string[]
+  transcripts: string[]
+  credits: string[]
   crosstabs: { human: Crosstab; agent: Crosstab }
 }
+
+/** What a crosstab counts for one participant; never written out as a row. */
+type TabRecord = { intake: IntakeAnswers; fields: CapturedFields; wonderYikes?: Derived['wonderYikes'] }
 
 export type ExportDeps = {
   db: Database.Database
@@ -105,16 +107,20 @@ const pBand = (v: number | 'declined'): string =>
   v === 'declined' ? 'declined' : v < 0.01 ? '<1%' : v < 0.1 ? '1–9%' : v < 0.5 ? '10–49%' : v < 0.9 ? '50–89%' : '90–100%'
 const SEVEN = ['1', '2', '3', '4', '5', '6', '7']
 
-/** Captured fields as crosstab columns: name, possible bands, and one participant's band (if any). */
-const COLUMNS: { name: string; bands: string[]; of: (f: CapturedFields) => string | undefined }[] = [
-  ...(['pDoom', 'pFoom', 'pZoo'] as const).map((k) => ({ name: k, bands: P_BANDS, of: (f: CapturedFields) => (f[k] === undefined ? undefined : pBand(f[k])) })),
-  { name: 'wrongAbout', bands: ['doom', 'foom', 'zoo', 'declined'], of: (f) => f.wrongAbout },
-  { name: 'stimulusWonderYikes', bands: SEVEN, of: (f) => (f.stimulusWonderYikes === undefined ? undefined : String(f.stimulusWonderYikes)) },
-  ...CARDS.map((c) => ({ name: `card:${c.id}`, bands: SEVEN, of: (f: CapturedFields) => (f.cardRatings?.[c.id] === undefined ? undefined : String(f.cardRatings[c.id])) })),
+const WONDER_YIKES: Derived['wonderYikes'][] = ['wonder', 'yikes', 'mixed', 'neither', 'unclear']
+
+/** Crosstab columns (captured fields, then the coded wonderYikes): name, possible bands, one participant's band. */
+const COLUMNS: { name: string; bands: string[]; of: (r: TabRecord) => string | undefined }[] = [
+  ...(['pDoom', 'pFoom', 'pZoo'] as const).map((k) => ({ name: k, bands: P_BANDS, of: ({ fields: f }: TabRecord) => (f[k] === undefined ? undefined : pBand(f[k])) })),
+  { name: 'wrongAbout', bands: ['doom', 'foom', 'zoo', 'declined'], of: (r) => r.fields.wrongAbout },
+  { name: 'stimulusWonderYikes', bands: SEVEN, of: (r) => (r.fields.stimulusWonderYikes === undefined ? undefined : String(r.fields.stimulusWonderYikes)) },
+  ...CARDS.map((c) => ({ name: `card:${c.id}`, bands: SEVEN, of: ({ fields: f }: TabRecord) => (f.cardRatings?.[c.id] === undefined ? undefined : String(f.cardRatings[c.id])) })),
+  // Only coded rows carry wonderYikes (R21/R22): numbers-tier and uncoded participants don't count here.
+  { name: 'wonderYikes', bands: WONDER_YIKES, of: (r) => r.wonderYikes },
 ]
 
 /** Every cell of every intake × captured table, from zero, then suppressed under MIN_CELL. */
-export function crosstab(questions: IntakeQuestion[], entries: Pick<BundleEntry, 'intake' | 'fields'>[]): Crosstab {
+export function crosstab(questions: IntakeQuestion[], entries: TabRecord[]): Crosstab {
   const out: Crosstab = {}
   for (const q of questions) {
     const labels = rowLabels(q)
@@ -124,7 +130,7 @@ export function crosstab(questions: IntakeQuestion[], entries: Pick<BundleEntry,
       for (const r of labels) counts[r] = Object.fromEntries(col.bands.map((b) => [b, 0]))
       for (const e of entries) {
         const v = e.intake[q.id]
-        const c = col.of(e.fields)
+        const c = col.of(e)
         if (v === undefined || c === undefined) continue
         for (const r of Array.isArray(v) ? v : [String(v)]) if (counts[r]?.[c] !== undefined) counts[r][c]++
       }
@@ -149,7 +155,7 @@ async function lookupHandle(fetch: FetchJson, pid: string, did: string): Promise
   return null
 }
 
-function shuffle<T>(xs: T[]): T[] {
+export function shuffle<T>(xs: T[]): T[] {
   for (let i = xs.length - 1; i > 0; i--) {
     const j = randomInt(i + 1)
     ;[xs[i], xs[j]] = [xs[j]!, xs[i]!]
@@ -199,44 +205,47 @@ export async function runExport(deps: ExportDeps, outPath: string): Promise<Expo
   const pending = new Set(deps.participants.pendingDiscards())
   let creditFailed = 0
   let uncoded = 0
-  const entries: BundleEntry[] = []
+  const rows: BundleEntry[] = []
+  const quotes: string[] = []
+  const transcripts: string[] = []
+  const credits: string[] = []
+  const tabs = { human: [] as TabRecord[], agent: [] as TabRecord[] }
   for (const p of deps.participants.listByState({ sections: ['done'] })) {
     if (!p.tier || p.tier === 'discard' || pending.has(p.id)) continue
-    const e: BundleEntry = {
-      rid: randomBytes(9).toString('base64url'),
-      isAgent: p.isAgent,
-      tier: p.tier,
-      intake: intakeBands(p.isAgent, deps.participants.intake(p.id)),
-      fields: deps.participants.fields(p.id),
-    }
+    const row: BundleEntry = { rid: randomBytes(9).toString('base64url'), isAgent: p.isAgent, tier: p.tier, fields: deps.participants.fields(p.id) }
+    const tab: TabRecord = { intake: intakeBands(p.isAgent, deps.participants.intake(p.id)), fields: row.fields }
     if (PARAPHRASE_TIERS.includes(p.tier)) {
       const d = deps.derived.get(p.id)
       if (!d?.coded) uncoded++
       else {
-        e.themes = d.themes
-        e.wonderYikes = d.wonderYikes
-        e.consciousness = d.consciousness
-        e.paraphrases = d.paraphrases
-        const quotes = QUOTE_TIERS.includes(p.tier) ? (d.approved?.quotes ?? []).map((i) => d.quoteCandidates[i]?.quote).filter((q) => q !== undefined) : []
-        if (quotes.length > 0) e.quotes = quotes
-        if (TRANSCRIPT_TIERS.includes(p.tier) && d.approved?.transcript === true && d.anonymizedTranscript) e.transcript = d.anonymizedTranscript
+        row.themes = d.themes
+        row.wonderYikes = tab.wonderYikes = d.wonderYikes
+        row.consciousness = d.consciousness
+        row.paraphrases = d.paraphrases
+        if (QUOTE_TIERS.includes(p.tier)) {
+          for (const i of d.approved?.quotes ?? []) {
+            const q = d.quoteCandidates[i]?.quote
+            if (q !== undefined) quotes.push(q)
+          }
+        }
+        if (TRANSCRIPT_TIERS.includes(p.tier) && d.approved?.transcript === true && d.anonymizedTranscript) transcripts.push(d.anonymizedTranscript)
       }
     }
     if (p.tier === 'idgaf' && p.credit) {
       const h = handles.get(p.id)
-      if (h) e.credit = h
+      if (h) credits.push(h)
       else creditFailed++
     }
-    entries.push(e)
+    rows.push(row)
+    ;(p.isAgent ? tabs.agent : tabs.human).push(tab)
   }
-  shuffle(entries)
   const bundle: Bundle = {
-    meta: { exportedAt: new Date(now).toISOString().slice(0, 10), n: entries.length, nAgents: entries.filter((e) => e.isAgent).length },
-    participants: entries,
-    crosstabs: {
-      human: crosstab(HUMAN_BANDS, entries.filter((e) => !e.isAgent)),
-      agent: crosstab(AGENT_BANDS, entries.filter((e) => e.isAgent)),
-    },
+    meta: { exportedAt: new Date(now).toISOString().slice(0, 10), n: rows.length, nAgents: tabs.agent.length },
+    participants: shuffle(rows),
+    quotes: shuffle(quotes),
+    transcripts: shuffle(transcripts),
+    credits: credits.sort(),
+    crosstabs: { human: crosstab(HUMAN_BANDS, tabs.human), agent: crosstab(AGENT_BANDS, tabs.agent) },
   }
   writeAtomic(outPath, JSON.stringify(bundle, null, 2) + '\n')
   deps.db.transaction(() => {

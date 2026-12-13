@@ -13,3 +13,10 @@ export function captureStdout(fn: () => void): string {
   }
   return out
 }
+
+import { Keyring } from '../src/crypto.js'
+
+/** A Keyring over a deterministic master key (fill byte selects the key). */
+export function testKeyring(fill = 7): Keyring {
+  return new Keyring(Buffer.alloc(32, fill))
+}

@@ -121,6 +121,17 @@ export class Engine {
     return stopAt !== null ? { ...e, stopAt: null } : e
   }
 
+  /**
+   * After GRACE_ENDS (the loop decides when): a message in a pre-strike section goes straight to
+   * strike, with no model call. "stop" still works, and other sections behave as in handle().
+   */
+  async forceStrike(pid: string, text: string, now: number): Promise<Effects> {
+    const p = this.d.participants.get(pid)
+    if (!PRE_STRIKE.includes(p.section) || normalize(text) === 'stop') return this.handle(pid, text, now)
+    const e = toStrike(p.section, text, now)
+    return this.state.stopAt(pid) !== null ? { ...e, stopAt: null } : e
+  }
+
   private async route(p: Participant, text: string, cmd: string, now: number): Promise<Effects> {
     const reply = (o: Outbound): Effects => ({ now, turns: [], outbound: [o] })
     switch (p.section) {
@@ -143,10 +154,7 @@ export class Engine {
     const history = this.d.transcript.all(p.id)
     const turns: NewTurn[] = [{ role: 'participant', text, section: s }]
     const bud = this.d.budget.participant(p.id, p.isAgent)
-    if (bud.atCeiling) {
-      turns.push({ role: 'interviewer', text: COPY.strikePrompt, section: 'strike' })
-      return { now, turns, section: 'strike', outbound: say(COPY.strikePrompt) }
-    }
+    if (bud.atCeiling) return toStrike(s, text, now)
     if (!this.d.budget.status(now).dailyOpen) return this.deferred(now)
     if (this.briefDue(history, s)) turns.push({ role: 'system', text: this.brief(s, p), section: s })
     if (bud.shouldWrapUp && !history.some((t) => t.role === 'system' && t.text === COPY.wrapUp)) turns.push({ role: 'system', text: COPY.wrapUp, section: s })
@@ -280,6 +288,15 @@ export class Engine {
       return true
     })()
   }
+}
+
+/** The participant's message in section `s`, then the strike prompt: straight to strike (ceiling, or after grace). */
+function toStrike(s: Section, text: string, now: number): Effects {
+  const turns: NewTurn[] = [
+    { role: 'participant', text, section: s },
+    { role: 'interviewer', text: COPY.strikePrompt, section: 'strike' },
+  ]
+  return { now, turns, section: 'strike', outbound: say(COPY.strikePrompt) }
 }
 
 /** Unsaved turns as the model sees them, with provisional ids -(i + 1). */

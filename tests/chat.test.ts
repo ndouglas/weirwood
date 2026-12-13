@@ -208,7 +208,29 @@ describe('BskyChat', () => {
   })
 })
 
+describe('BskyChat.members', () => {
+  it('returns the other members of a convo, excluding the bot', async () => {
+    const { chat, calls } = setup({
+      'chat.bsky.convo.getConvo': () => ({
+        convo: { id: 'c1', rev: 'r', muted: false, unreadCount: 0, members: [{ did: BOT, handle: 'bot.test' }, { did: 'did:plc:alice', handle: 'a.test' }, { did: 'did:plc:bob', handle: 'b.test' }] },
+      }),
+    })
+    await chat.login()
+    expect(await chat.members('c1')).toEqual(['did:plc:alice', 'did:plc:bob'])
+    expect(calls.find((x) => x.path === 'chat.bsky.convo.getConvo')!.headers.get('atproto-proxy')).toBe('did:web:api.bsky.chat#bsky_chat')
+  })
+})
+
 describe('FakeChat', () => {
+  it('derives members from queued messages unless set', async () => {
+    const f = new FakeChat()
+    f.queueEvents([{ kind: 'message', convoId: 'c', senderDid: 'did:a', messageId: 'm', text: 't', sentAt: new Date(0) }])
+    expect(await f.members('c')).toEqual(['did:a'])
+    f.setMembers('c', ['did:a', 'did:b'])
+    expect(await f.members('c')).toEqual(['did:a', 'did:b'])
+    expect(await f.members('none')).toEqual([])
+  })
+
   it('records sends, accepts, leaves; scripts events, profiles and send failure', async () => {
     const f = new FakeChat()
     await f.login()

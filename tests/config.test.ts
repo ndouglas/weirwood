@@ -9,6 +9,7 @@ const base = {
   PUBLIC_URL: 'https://weirwood.example.com/',
   WINDOW_OPENS: '2027-01-01T00:00:00Z',
   WINDOW_CLOSES: '2027-01-08T00:00:00Z',
+  DELETE_BY: '2027-06-30T00:00:00Z',
 }
 
 describe('loadConfig', () => {
@@ -35,6 +36,11 @@ describe('loadConfig', () => {
     const c = loadConfig({ ...base, GRACE_ENDS: '2027-01-20T00:00:00Z', PUBLISHED_AT: '2027-02-01T00:00:00Z' })
     expect(c.graceEnds.toISOString()).toBe('2027-01-20T00:00:00.000Z')
     expect(c.publishedAt?.toISOString()).toBe('2027-02-01T00:00:00.000Z')
+  })
+  it('requires DELETE_BY as an ISO date', () => {
+    expect(loadConfig(base).deleteBy.toISOString()).toBe('2027-06-30T00:00:00.000Z')
+    expect(() => loadConfig({ ...base, DELETE_BY: undefined })).toThrow(/DELETE_BY/)
+    expect(() => loadConfig({ ...base, DELETE_BY: 'someday' })).toThrow(/DELETE_BY/)
   })
   it('rejects unparseable dates without echoing the value', () => {
     expect(() => loadConfig({ ...base, WINDOW_OPENS: 'next tuesday' })).toThrow(/WINDOW_OPENS/)

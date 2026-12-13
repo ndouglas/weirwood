@@ -608,3 +608,31 @@ describe('text helpers', () => {
     for (const p of parts) expect(graphemes(p)).toBeLessThanOrEqual(1000)
   })
 })
+
+describe('Engine: forceStrike (after GRACE_ENDS)', () => {
+  it('moves a pre-strike section straight to strike without a model call', async () => {
+    const s = setup({ script: () => ({ sidecar: { sectionDone: false, captured: {} } }) })
+    await s.begin()
+    const calls = s.model.requests.length
+    const id = s.inbound(T0)
+    const e = await s.engine.forceStrike(s.pid, 'still here', T0)
+    expect(s.model.requests.length).toBe(calls)
+    expect(e.section).toBe('strike')
+    expect(texts(e)).toEqual([COPY.strikePrompt])
+    expect(s.engine.apply(s.pid, e, [id])).toBe(true)
+    s.checkR15()
+    expect(s.section()).toBe('strike')
+    const all = s.transcript.all(s.pid)
+    expect(all.slice(-2).map((t) => [t.role, t.text, t.section])).toEqual([
+      ['participant', 'still here', 'warmup'],
+      ['interviewer', COPY.strikePrompt, 'strike'],
+    ])
+  })
+  it('still honours stop, and behaves like handle outside the pre-strike sections', async () => {
+    const s = setup({ script: () => ({ sidecar: { sectionDone: false, captured: {} } }) })
+    await s.begin()
+    expect(texts(await s.engine.forceStrike(s.pid, 'stop', T0))).toEqual([COPY.stopConfirm])
+    s.participants.setSection(s.pid, 'awaiting_consent')
+    expect((await s.engine.forceStrike(s.pid, 'hi', T0)).outbound).toEqual([{ link: 'consent' }])
+  })
+})

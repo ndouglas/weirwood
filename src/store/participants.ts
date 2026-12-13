@@ -143,6 +143,10 @@ export class Participants {
     this.db.prepare('UPDATE participants SET tier = ?, credit = ? WHERE id = ?').run(tier, credit ? 1 : 0, id)
   }
 
+  setQueued(id: string, queued: boolean): void {
+    this.db.prepare('UPDATE participants SET queued = ? WHERE id = ?').run(queued ? 1 : 0, id)
+  }
+
   touch(id: string, now: number): void {
     this.db.prepare('UPDATE participants SET last_active_at = ? WHERE id = ?').run(now, id)
   }
@@ -189,8 +193,8 @@ export class Participants {
   discard(id: string): void {
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM participants WHERE id = ?').run(id)
-      // Engine state (src/engine/state.ts) lives in meta, which has no foreign key to cascade.
-      this.db.prepare("DELETE FROM meta WHERE key LIKE 'engine:%:' || ?").run(id)
+      // Engine and loop state (src/engine/state.ts, src/loop/inbound.ts) live in meta, which has no foreign key to cascade.
+      this.db.prepare("DELETE FROM meta WHERE key LIKE 'engine:%:' || ? OR key LIKE 'loop:%:' || ?").run(id, id)
     })()
     this.db.exec('VACUUM')
     const r = this.db.pragma('wal_checkpoint(TRUNCATE)') as { busy: number }[]

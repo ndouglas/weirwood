@@ -26,6 +26,15 @@ export type EventName =
   | 'chat_error'
   | 'discarded'
   | 'scrub_incomplete'
+  | 'participant_started'
+  | 'participant_queued'
+  | 'participant_promoted'
+  | 'refused_closed'
+  | 'refused_gate'
+  | 'group_left'
+  | 'loop_guard_paused'
+  | 'rate_limited'
+  | 'cursor_seeded'
 
 export type CapturedFields = {
   pDoom?: number | 'declined'

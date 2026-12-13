@@ -21,6 +21,8 @@ export interface Chat {
   send(convoId: string, text: string): Promise<void>
   leave(convoId: string): Promise<void>
   profile(did: string): Promise<{ createdAt: Date; postsCount: number }>
+  /** DIDs of the convo's members other than the bot (more than one: a group convo). */
+  members(convoId: string): Promise<string[]>
 }
 
 /** Content-free error: the message is only the operation code. Never carries ids, text or the underlying cause. */
@@ -215,6 +217,14 @@ export class BskyChat implements Chat {
     await this.wrap('leave_failed', () => api.leaveConvo({ convoId }))
   }
 
+  async members(convoId: string): Promise<string[]> {
+    const { api, did } = this.chat()
+    return this.wrap('members_failed', async () => {
+      const { data } = await api.getConvo({ convoId })
+      return data.convo.members.map((m) => m.did).filter((d) => d !== did)
+    })
+  }
+
   /** `createdAt` falls back to `indexedAt` when the profile record lacks it. */
   async profile(did: string): Promise<{ createdAt: Date; postsCount: number }> {
     if (!this.botDid) throw new ChatError('not_logged_in')
@@ -233,11 +243,18 @@ export class FakeChat implements Chat {
   left: string[] = []
   private queue: ChatEvent[] = []
   private profiles = new Map<string, { createdAt: Date; postsCount: number }>()
+  private convoMembers = new Map<string, string[]>()
   private failSend = false
   private polls = 0
 
   async login(): Promise<void> {}
-  queueEvents(events: ChatEvent[]): void { this.queue.push(...events) }
+  queueEvents(events: ChatEvent[]): void {
+    for (const e of events) if (e.kind === 'message' && !this.convoMembers.has(e.convoId)) this.convoMembers.set(e.convoId, [e.senderDid])
+    this.queue.push(...events)
+  }
+  /** Script a convo's other members (by default, the first sender seen in it). */
+  setMembers(convoId: string, dids: string[]): void { this.convoMembers.set(convoId, dids) }
+  async members(convoId: string): Promise<string[]> { return [...(this.convoMembers.get(convoId) ?? [])] }
   setProfile(did: string, p: { createdAt: Date; postsCount: number }): void { this.profiles.set(did, p) }
   failNextSend(): void { this.failSend = true }
 

@@ -10,6 +10,8 @@ export interface Config {
   windowCloses: Date
   graceEnds: Date
   publishedAt: Date | null
+  /** When everything is deleted (R12): shown in the welcome, the goodbye and /about. */
+  deleteBy: Date
   timezone: string
 }
 
@@ -57,6 +59,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     windowCloses,
     graceEnds: optDate(env, 'GRACE_ENDS') ?? new Date(windowCloses.getTime() + 4 * DAY_MS),
     publishedAt: optDate(env, 'PUBLISHED_AT'),
+    deleteBy: date(env, 'DELETE_BY'),
     timezone: env.TIMEZONE ?? 'America/New_York',
   }
 }

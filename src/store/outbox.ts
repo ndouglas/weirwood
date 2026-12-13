@@ -34,6 +34,28 @@ export class Outbox {
     return rows.map((r) => ({ id: r.id, item: JSON.parse(this.keys.open(dek, r.sealed, `${pid}:outbox:${r.id}`)) as Outbound }))
   }
 
+  /** The oldest unsent row, read fresh: the drainer calls this before every send and holds nothing across sends. */
+  next(pid: string): { id: number; item: Outbound } | null {
+    const r = this.db
+      .prepare('SELECT id, sealed FROM outbox WHERE participant_id = ? AND sent_at IS NULL ORDER BY id LIMIT 1')
+      .get(pid) as { id: number; sealed: Buffer } | undefined
+    if (!r) return null
+    return { id: r.id, item: JSON.parse(this.keys.open(this.participants.dataKey(pid), r.sealed, `${pid}:outbox:${r.id}`)) as Outbound }
+  }
+
+  /** Mark a row sent. False if it vanished meanwhile (a strike "yes" or a discard deleted it): a no-op. */
+  markSent(id: number, now: number): boolean {
+    return this.db.prepare('UPDATE outbox SET sent_at = ? WHERE id = ? AND sent_at IS NULL').run(now, id).changes === 1
+  }
+
+  /** Participants with unsent rows, oldest row first. */
+  pending(): string[] {
+    const rows = this.db
+      .prepare('SELECT participant_id AS pid FROM outbox WHERE sent_at IS NULL GROUP BY participant_id ORDER BY MIN(id)')
+      .all() as { pid: string }[]
+    return rows.map((r) => r.pid)
+  }
+
   /** Drop every row for the participant, sent or not (they may quote words about to be struck). Caller VACUUMs. */
   deleteAll(pid: string): void {
     this.db.prepare('DELETE FROM outbox WHERE participant_id = ?').run(pid)

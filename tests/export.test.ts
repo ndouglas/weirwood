@@ -3,14 +3,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EMPTY_DERIVED } from '../src/analysis/sealed.js'
-import { runExport, suppressColumn, type Bundle } from '../src/analysis/export.js'
+import { runExport, suppressColumn, suppressTable, type Bundle, type Cell } from '../src/analysis/export.js'
 import { AGENT_ANSWER, HUMAN_ANSWER, INTAKE_HUMAN, PREFER_NOT } from '../src/guide/guide.js'
 import { HttpError, type FetchJson } from '../src/http.js'
 import { DerivedStore, type Derived } from '../src/store/derived.js'
 import { Participants } from '../src/store/participants.js'
 import type { CapturedFields, IntakeAnswers, Tier } from '../src/types.js'
 import { markReexportIfExported } from '../src/analysis/approval.js'
-import { openDb } from '../src/db/index.js'
+import { BUSY_TIMEOUT_MS, openDb } from '../src/db/index.js'
 import { tempDb, tempDbFile, testKeyring } from './helpers.js'
 
 const NOW = Date.UTC(2027, 1, 20, 13, 45, 12)
@@ -285,6 +285,20 @@ describe('runExport: identity and re-identification', () => {
     expect(suppressColumn({ a: 7, b: 0, c: 0 }, 7)).toEqual({ a: '<5', b: '<5', c: '<5' })
   })
 
+  it('suppressTable: no row or column is left with exactly one hidden cell (R22b)', () => {
+    // Column rules alone hide only r1/b (3); the row r1 would then have one hidden cell, recoverable
+    // from r1's total in any table where r1 is fully shown. And so on until stable.
+    const t = suppressTable(
+      { r1: { a: 10, b: 3, c: 9 }, r2: { a: 10, b: 8, c: 9 }, r3: { a: 6, b: 8, c: 12 } },
+      { a: 26, b: 19, c: 30 },
+    )
+    const hiddenIn = (cells: Cell[]) => cells.filter((c) => c === '<5').length
+    for (const r of Object.values(t)) expect(hiddenIn(Object.values(r))).not.toBe(1)
+    for (const b of ['a', 'b', 'c']) expect(hiddenIn(Object.values(t).map((r) => r[b]!))).not.toBe(1)
+    expect(t.r1!.b).toBe('<5')
+    expect(Object.values(t).flatMap((r) => Object.values(r)).filter((c) => c !== '<5').length).toBeGreaterThan(0)
+  })
+
   it('no crosstab cell is recoverable or homogeneous given column totals rebuilt from participants[]', async () => {
     const s = setup()
     let seed = 42
@@ -334,6 +348,28 @@ describe('runExport: identity and re-identification', () => {
       }
     }
     expect(shownCells).toBeGreaterThan(20) // the guard isn't vacuous
+
+    // Row totals: an intake answer's total is known wherever a table shows its whole row (and is the
+    // same across the columns everyone answers). Take the largest such sum per answer, as an attacker would.
+    for (const group of ['human', 'agent'] as const) {
+      for (const [, byCol] of Object.entries(bundle.crosstabs[group])) {
+        const known = new Map<string, number>()
+        for (const table of Object.values(byCol)) {
+          for (const [label, row] of Object.entries(table)) {
+            const cells = Object.values(row)
+            if (cells.every((c) => c !== '<5')) known.set(label, Math.max(known.get(label) ?? 0, cells.reduce<number>((a, c) => a + (c as number), 0)))
+          }
+        }
+        for (const table of Object.values(byCol)) {
+          for (const [label, row] of Object.entries(table)) {
+            const cells = Object.values(row)
+            const hidden = cells.filter((c) => c === '<5').length
+            expect(hidden).not.toBe(1) // no row is left with a single hidden cell
+            if (hidden === 1 && known.has(label)) throw new Error('recoverable from the row total')
+          }
+        }
+      }
+    }
   })
 
   it('agents are tabulated apart from humans', async () => {
@@ -345,7 +381,7 @@ describe('runExport: identity and re-identification', () => {
     expect(bundle.crosstabs.agent.wonder_yikes_baseline!.wrongAbout!['3']!.foom).toBe(5)
     expect(bundle.crosstabs.human.wonder_yikes_baseline!.wrongAbout!['3']!.foom).toBe('<5')
     expect(bundle.crosstabs.agent).not.toHaveProperty('age')
-    expect(bundle.meta).toEqual({ exportedAt: '2027-02-20', n: 10, nAgents: 10 })
+    expect(bundle.meta).toEqual({ exportedAt: '2027-02-20', n: 10, nAgents: 10, suppressionNote: '"<5" means suppressed for privacy, not necessarily fewer than 5' })
   })
 
   it('p-values in rows are rounded to whole percent', async () => {
@@ -378,18 +414,20 @@ describe('runExport: the file and the flags', () => {
     // A second process (the Deployment) on the same file, writing while the export awaits the network.
     const other = openDb(f.path)
     const p2 = new Participants(other, testKeyring())
+    let flagDuringLookup: string | null = null
     const fetchJson: FetchJson = async <T>(url: string) => {
       other.transaction(() => {
         p2.setTier(changer, 'numbers', false)
         p2.setTier(credited, 'idgaf', false) // withdrew credit after the lookup started
         markReexportIfExported(other)
       })()
-      expect(s.meta('reexport_needed')).toBe('1')
+      flagDuringLookup = s.meta('reexport_needed')
       return { did: decodeURIComponent(url.split('actor=')[1]!), handle: 'friend.example.com' } as T
     }
     const out = join(s.dir, 'b3.json')
     const stats = await runExport({ db: s.db, participants: s.participants, derived: s.derived, now: () => NOW, fetchJson }, out)
     const bundle = JSON.parse(readFileSync(out, 'utf8')) as Bundle
+    expect(flagDuringLookup).toBe('1') // the other connection's write was visible before the export transaction
     expect(bundle.quotes).toEqual([]) // the change to numbers made it in
     expect(bundle.credits).toEqual([]) // the withdrawn credit is dropped, not counted as a failure
     expect(stats.creditFailed).toBe(0)
@@ -401,6 +439,11 @@ describe('runExport: the file and the flags', () => {
     })()
     expect(s.meta('reexport_needed')).toBe('1')
     other.close()
+  })
+
+  it('openDb sets a busy timeout, so a write waits out the other connection instead of failing at once', () => {
+    expect(BUSY_TIMEOUT_MS).toBe(15_000)
+    expect(tempDb().pragma('busy_timeout', { simple: true })).toBe(15_000)
   })
 
   it('timestamps are dates only, and the log carries counts only', async () => {

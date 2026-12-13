@@ -48,6 +48,10 @@ const FOLD: Record<string, string> = {
   '“': '"', '”': '"', '„': '"', '‟': '"', '″': '"', '«': '"', '»': '"',
   '‐': '-', '‑': '-', '‒': '-', '–': '-', '—': '-', '―': '-', '−': '-',
 }
+// Limitation: whole-word matching assumes spaces between words. In scripts written without them
+// (Chinese, Japanese, Thai) a phrase inside a run of letters never has a boundary, so it reports as
+// unmatched and the participant is asked again (422) rather than silently missed; they can cut the
+// whole run instead.
 const WORD = /[\p{L}\p{N}\p{M}_]/u
 
 /**

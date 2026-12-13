@@ -52,8 +52,10 @@ export type BundleEntry = {
   paraphrases?: string[]
 }
 
+export const SUPPRESSION_NOTE = '"<5" means suppressed for privacy, not necessarily fewer than 5'
+
 export type Bundle = {
-  meta: { exportedAt: string; n: number; nAgents: number }
+  meta: { exportedAt: string; n: number; nAgents: number; suppressionNote: typeof SUPPRESSION_NOTE }
   participants: BundleEntry[]
   quotes: string[]
   transcripts: string[]
@@ -123,21 +125,44 @@ const COLUMNS: { name: string; bands: string[]; of: (r: Columnar) => string | un
 ]
 
 /**
- * One column of a table (a captured value), suppressed (R22a). `total` is the column total T anyone
- * can count from the published rows. A cell is shown only if n ≥ 5 and T − n ≥ 5: otherwise it is a
- * small cell, or it tells you who is NOT in it (a homogeneous column, n == T, is the worst case).
- * Exactly one suppressed cell would be recoverable as T minus the shown cells, so the next smallest
- * shown cell is suppressed with it. Zero cells count as suppressed (they show "<5" too).
+ * One intake × column table, suppressed (R22a, R22b). `counts` is row (intake answer) → band → n;
+ * `totals` is band → T, the column total anyone can count from the published rows.
+ * - A cell is shown only if n ≥ 5 and T − n ≥ 5: otherwise it is a small cell, or it tells you who is
+ *   NOT in it (a homogeneous column, n == T, is the worst case). Zero cells are hidden too.
+ * - Column totals are public, and so, effectively, are row totals: a row's total is the same in every
+ *   table everyone answers (pDoom, pFoom, pZoo, wrongAbout), so a fully shown row in one table gives it
+ *   away. A line (row or column) with exactly one hidden cell would make that cell its total minus the
+ *   shown cells, so its smallest shown cell is hidden too. Repeated over rows and columns until stable.
  */
-export function suppressColumn(cells: Record<string, number>, total: number): Record<string, Cell> {
-  const hidden = new Set(Object.keys(cells).filter((r) => cells[r]! < MIN_CELL || total - cells[r]! < MIN_CELL))
-  if (hidden.size === 1) {
-    const next = Object.keys(cells)
-      .filter((r) => !hidden.has(r))
-      .sort((a, b) => cells[a]! - cells[b]!)[0]
-    if (next !== undefined) hidden.add(next)
+export function suppressTable(counts: Record<string, Record<string, number>>, totals: Record<string, number>): Record<string, Record<string, Cell>> {
+  const rows = Object.keys(counts)
+  const bands = rows.length ? Object.keys(counts[rows[0]!]!) : []
+  const key = (r: string, b: string) => `${r}\u0000${b}`
+  const hidden = new Set<string>()
+  for (const r of rows) for (const b of bands) {
+    const n = counts[r]![b]!
+    if (n < MIN_CELL || (totals[b] ?? 0) - n < MIN_CELL) hidden.add(key(r, b))
   }
-  return Object.fromEntries(Object.keys(cells).map((r) => [r, hidden.has(r) ? '<5' : cells[r]!] as const))
+  /** If the line has exactly one hidden cell and any shown one, hide its smallest shown cell. */
+  const fix = (cells: [string, string][]): boolean => {
+    if (cells.filter(([r, b]) => hidden.has(key(r, b))).length !== 1) return false
+    const next = cells.filter(([r, b]) => !hidden.has(key(r, b))).sort((x, y) => counts[x[0]]![x[1]]! - counts[y[0]]![y[1]]!)[0]
+    if (!next) return false
+    hidden.add(key(next[0], next[1]))
+    return true
+  }
+  for (let changed = true; changed; ) {
+    changed = false
+    for (const b of bands) changed = fix(rows.map((r) => [r, b])) || changed
+    for (const r of rows) changed = fix(bands.map((b) => [r, b])) || changed
+  }
+  return Object.fromEntries(rows.map((r) => [r, Object.fromEntries(bands.map((b) => [b, hidden.has(key(r, b)) ? '<5' : counts[r]![b]!] as const))]))
+}
+
+/** One column on its own (a table with one band): the column rules of suppressTable. */
+export function suppressColumn(cells: Record<string, number>, total: number): Record<string, Cell> {
+  const t = suppressTable(Object.fromEntries(Object.entries(cells).map(([r, n]) => [r, { x: n }])), { x: total })
+  return Object.fromEntries(Object.keys(cells).map((r) => [r, t[r]!.x!] as const))
 }
 
 /**
@@ -167,13 +192,7 @@ export function crosstab(questions: IntakeQuestion[], entries: TabRecord[], publ
         if (v === undefined || c === undefined) continue
         for (const r of Array.isArray(v) ? v : [String(v)]) if (counts[r]?.[c] !== undefined) counts[r][c]++
       }
-      // Suppress per column (captured value b), then lay the cells back out as row → band.
-      const shown: Record<string, Record<string, Cell>> = Object.fromEntries(labels.map((r) => [r, {}]))
-      for (const b of col.bands) {
-        const column = suppressColumn(Object.fromEntries(labels.map((r) => [r, counts[r]![b]!])), totals.get(col.name)![b]!)
-        for (const r of labels) shown[r]![b] = column[r]!
-      }
-      byCol[col.name] = shown
+      byCol[col.name] = suppressTable(counts, totals.get(col.name)!)
     }
     out[q.id] = byCol
   }
@@ -303,7 +322,7 @@ export async function runExport(deps: ExportDeps, outPath: string): Promise<Expo
       ;(p.isAgent ? tabs.agent : tabs.human).push(tab)
     }
     const bundle: Bundle = {
-      meta: { exportedAt: new Date(now).toISOString().slice(0, 10), n: rows.length, nAgents: tabs.agent.length },
+      meta: { exportedAt: new Date(now).toISOString().slice(0, 10), n: rows.length, nAgents: tabs.agent.length, suppressionNote: SUPPRESSION_NOTE },
       participants: shuffle(rows),
       quotes: shuffle(quotes),
       transcripts: shuffle(transcripts),

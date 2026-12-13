@@ -84,6 +84,17 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
   closed:
     `Thanks for stopping by! This study isn't starting new interviews any more, so I can't take you through it. Watch ${NATHAN} for the report. Nothing about you has been stored.`,
 
+  notOpenYet:
+    `Thanks for coming by early! The study isn't open yet, so I can't start an interview just now. Watch ${NATHAN} for when it opens, then DM me again. Nothing about you has been stored.`,
+
+  /** Sent when someone past intake can't be started after all (budget closed, or the window ended while they waited). */
+  closedBeforeStart:
+    `Sorry: the study stopped starting new interviews before your turn came up, so I can't take you through it after all. I've deleted everything about you from Nathan's server, your form answers included, and I'm clearing this conversation on my side. Thanks for wanting to take part. Watch ${NATHAN} for the report.`,
+
+  /** Sent once when the loop guard pauses a participant (the same messages arriving on repeat). */
+  loopPaused:
+    "The same messages seem to be arriving on repeat, so I've paused here in case something's stuck in a loop. Send something different whenever you're ready and we'll carry on.",
+
   gateRefused:
     "Thanks for coming by! To keep this from becoming free Claude for throwaway accounts, I can only interview accounts that are at least 30 days old with at least 10 posts. Nothing about you has been stored. If that changes while the study is open, come back!",
 

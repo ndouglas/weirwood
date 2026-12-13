@@ -35,6 +35,8 @@ export type EventName =
   | 'loop_guard_paused'
   | 'rate_limited'
   | 'cursor_seeded'
+  | 'closed_before_start'
+  | 'persist_failed'
 
 export type CapturedFields = {
   pDoom?: number | 'declined'

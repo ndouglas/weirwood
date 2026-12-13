@@ -2,10 +2,11 @@
 // engine, the stores and the budget together, and owns the gate, the queue, the window and the limits.
 //
 // Crash safety (Review Focus 2): every inbound message is persisted (sealed) before processing, keyed
-// on message_id. A participant's unprocessed inbound is taken under a DB lease, joined into one
-// engine.handle call, and Engine.apply writes the turns, the processed mark and the outbound rows in
-// one transaction. A crash before apply leaves the lease to expire and the turn is recomputed; a crash
-// after apply leaves rows in the outbox, which the drainer sends exactly once.
+// on message_id, and the poll cursor only advances past messages that were persisted. A participant's
+// unprocessed inbound is taken under a DB lease, joined into one engine.handle call, and Engine.apply
+// writes the turns, the processed mark and the outbound rows in one transaction. A crash before apply
+// leaves the lease to expire and the turn is recomputed; a crash after apply leaves rows in the
+// outbox, which the drainer sends exactly once.
 //
 // Links: outbound `{link: kind}` entries are resolved to URLs by `linkFor` BEFORE apply, so the outbox
 // stores the final text and a resend sends the same link. (The drainer resolves any link row it meets
@@ -18,14 +19,15 @@ import type { Budget } from './budget.js'
 import type { Chat, ChatEvent } from './chat.js'
 import type { Keyring } from './crypto.js'
 import type { Effects, Engine } from './engine.js'
-import { gate } from './gate.js'
+import { graphemes } from './engine/text.js'
 import { COPY } from './guide/copy.js'
 import { SECTION_ORDER } from './guide/guide.js'
 import { log } from './log.js'
+import { Arrivals, type Pass } from './loop/arrivals.js'
 import { InboundQueue } from './loop/inbound.js'
 import { IDLE_MS, MAX_ACTIVE, Slots } from './loop/slots.js'
 import { Outbox, type Outbound } from './store/outbox.js'
-import { AlreadyParticipating, pidTag, type Participants } from './store/participants.js'
+import { pidTag, type Participants } from './store/participants.js'
 
 export type LinkKind = Extract<Outbound, { link: string }>['link']
 export type LoopEngine = Pick<Engine, 'handle' | 'begin' | 'apply' | 'forceStrike'>
@@ -48,30 +50,36 @@ export type LoopDeps = {
 export const TICK_MS = 5000
 /** Participant turns per hour (§9); more waits in `inbound` until the hour rolls. */
 export const TURNS_PER_HOUR = 30
+/** Joined text per turn; later messages wait for the next turn. At least one message is always taken. */
+export const MAX_TURN_GRAPHEMES = 4000
 const HOUR_MS = 60 * 60 * 1000
 /** After a failed begin, wait this long before retrying (handle failures wait out their lease instead). */
 const RETRY_MS = 2 * 60 * 1000
 /** Pages of chat log drained per tick. */
 const MAX_POLL_PAGES = 50
 const CURSOR_KEY = 'loop:cursor'
-
-/** Per-poll bookkeeping: convos settled this pass (refused, left, welcomed), so each gets one answer. */
-type Pass = { settled: Set<string>; arrived: Set<string> }
+const PRE_STRIKE = SECTION_ORDER.slice(0, SECTION_ORDER.indexOf('strike'))
+const admittedKey = (pid: string) => `loop:admitted:${pid}`
 
 export class Loop {
   private readonly inbound: InboundQueue
   private readonly outbox: Outbox
   private readonly slots: Slots
+  private readonly arrivals: Arrivals
   private readonly clock: () => number
   private readonly retryAt = new Map<string, number>()
+  /** Log state transitions only: participants currently rate-limited, and those whose sends are failing. */
+  private readonly limited = new Set<string>()
+  private readonly sendFailing = new Set<string>()
   private chain: Promise<unknown> = Promise.resolve()
   private timer: NodeJS.Timeout | undefined
   private busy = false
 
   constructor(private readonly d: LoopDeps) {
-    this.inbound = new InboundQueue(d.db, d.participants, d.keys)
     this.outbox = new Outbox(d.db, d.participants, d.keys)
+    this.inbound = new InboundQueue(d.db, d.participants, d.keys, this.outbox)
     this.slots = new Slots(d.db)
+    this.arrivals = new Arrivals({ ...d, inbound: this.inbound, outbox: this.outbox })
     this.clock = d.clock ?? Date.now
   }
 
@@ -106,15 +114,7 @@ export class Loop {
 
   /** After intake (R6): start the interview if a slot is free, else join the line. */
   kick(pid: string, now: number = this.clock()): Promise<void> {
-    return this.serial(async () => {
-      const p = this.d.participants.get(pid)
-      if (p.section !== 'warmup' || p.queued) return
-      if (this.slots.active(now, pid) >= MAX_ACTIVE || this.slots.queued().length > 0) {
-        this.enqueueInLine(pid, now)
-        return
-      }
-      await this.begin(pid, now)
-    })
+    return this.serial(() => this.admit(pid, now))
   }
 
   /** Queue a message for the participant (goodbye, nudges, approval requests). The next tick sends it. */
@@ -122,19 +122,9 @@ export class Loop {
     this.outbox.enqueue(pid, { text }, now)
   }
 
-  /** The one discard entry point (R5): best-effort leave of the DM thread, then delete everything. */
+  /** The one discard entry point (R5): delete everything, then best-effort leave the DM thread. */
   discard(pid: string): Promise<void> {
-    return this.serial(async () => {
-      let convoId: string
-      try {
-        convoId = this.d.participants.convoId(pid)
-      } catch {
-        return // already gone
-      }
-      await this.bestEffort(() => this.d.chat.leave(convoId))
-      this.d.participants.discard(pid)
-      log.event('discarded', { pid: pidTag(pid) })
-    })
+    return this.serial(() => this.discardNow(pid))
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -143,7 +133,28 @@ export class Loop {
     return run
   }
 
-  // ---- polling and arrivals ----
+  /**
+   * The single discard path. The data goes first, so a farewell can never outlive a failed discard
+   * (R17 as amended). The farewell is sent directly (the outbox went with the data), and the convo is
+   * left last, because a bot that has left a convo can no longer send to it.
+   */
+  private async discardNow(pid: string, farewell?: string): Promise<void> {
+    let convoId: string
+    try {
+      convoId = this.d.participants.convoId(pid)
+    } catch {
+      return // already gone
+    }
+    this.d.participants.discard(pid)
+    this.retryAt.delete(pid)
+    this.limited.delete(pid)
+    this.sendFailing.delete(pid)
+    log.event('discarded', { pid: pidTag(pid) })
+    if (farewell !== undefined) await this.arrivals.bestEffort(() => this.d.chat.send(convoId, farewell))
+    await this.arrivals.bestEffort(() => this.d.chat.leave(convoId))
+  }
+
+  // ---- polling ----
 
   private async poll(now: number): Promise<void> {
     let cursor = this.meta(CURSOR_KEY)
@@ -153,124 +164,73 @@ export class Loop {
       this.setMeta(CURSOR_KEY, cursor)
       log.event('cursor_seeded')
     }
+    // One pass spans every page of this drain, so a sender is answered once however their messages page.
+    const pass: Pass = { settled: new Set(), arrived: new Set() }
     for (let page = 0; page < MAX_POLL_PAGES; page++) {
       const r = await this.d.chat.pollLog(cursor)
-      await this.events(r.events, now)
-      // Persisted after the events are handled: a crash re-delivers them, and message_id dedupes.
+      // A message that couldn't be persisted keeps the old cursor: the next tick re-reads the page
+      // (message_id dedupes what was already stored).
+      if (!(await this.arrivals.handle(r.events, now, pass))) return
       cursor = r.cursor
       this.setMeta(CURSOR_KEY, cursor)
       if (!r.more) break
     }
   }
 
-  private async events(events: ChatEvent[], now: number): Promise<void> {
-    const pass: Pass = { settled: new Set(), arrived: new Set() }
-    for (const e of events) {
-      if (e.kind !== 'message') continue
-      try {
-        await this.message(e, now, pass)
-      } catch (err) {
-        log.error('chat_error', err)
-      }
-    }
-    for (const e of events) {
-      if (e.kind !== 'begin' || pass.settled.has(e.convoId)) continue
-      try {
-        await this.begun(e.convoId, now, pass)
-      } catch (err) {
-        log.error('chat_error', err)
-      }
-    }
-  }
-
-  private async message(e: Extract<ChatEvent, { kind: 'message' }>, now: number, pass: Pass): Promise<void> {
-    if (pass.settled.has(e.convoId) && !pass.arrived.has(e.convoId)) return
-    const p = this.d.participants.byDid(e.senderDid)
-    if (!p) return this.arrival(e.convoId, e.senderDid, now, pass, e.messageId)
-    if (pass.arrived.has(e.convoId)) {
-      // More from the same poll as the welcome: the welcome answers them too.
-      this.inbound.consume(p.id, e.messageId, now)
-      return
-    }
-    if (this.d.participants.convoId(p.id) !== e.convoId) return this.stray(e.convoId, pass)
-    if (this.inbound.persist(p.id, e.messageId, e.text, now) === 'stored') log.event('inbound_received', { pid: pidTag(p.id) })
-  }
-
-  /** A begin event is level-triggered (R18): check the DB before any profile fetch, accept or welcome. */
-  private async begun(convoId: string, now: number, pass: Pass): Promise<void> {
-    const members = await this.d.chat.members(convoId)
-    if (members.length > 1) return this.leaveGroup(convoId, pass)
-    if (members.length !== 1) return
-    const p = this.d.participants.byDid(members[0]!)
-    if (p) {
-      if (this.d.participants.convoId(p.id) === convoId) await this.bestEffort(() => this.d.chat.accept(convoId))
-      return
-    }
-    return this.arrival(convoId, members[0]!, now, pass, null, true)
-  }
-
-  /** A participant's message in a convo that isn't their interview's: leave it if it's a group. */
-  private async stray(convoId: string, pass: Pass): Promise<void> {
-    pass.settled.add(convoId)
-    if ((await this.d.chat.members(convoId)).length > 1) await this.leaveGroup(convoId, pass)
-  }
-
-  private async leaveGroup(convoId: string, pass: Pass): Promise<void> {
-    pass.settled.add(convoId)
-    await this.bestEffort(() => this.d.chat.leave(convoId))
-    log.event('group_left')
-  }
-
-  /**
-   * Someone with no participant row. Checks in order: one-to-one convo, window open, budget accepting,
-   * account gate. Refused: the refusal copy, sent directly, then leave the convo so the request doesn't
-   * re-surface, and store nothing. Accepted: create the participant, queue welcome + intake link, accept.
-   */
-  private async arrival(convoId: string, did: string, now: number, pass: Pass, messageId: string | null, membersChecked = false): Promise<void> {
-    pass.settled.add(convoId)
-    if (!membersChecked && (await this.d.chat.members(convoId)).length > 1) return this.leaveGroup(convoId, pass)
-    const { opens, closes } = this.d.window
-    let refusal: string | null = null
-    if (now < opens.getTime() || now >= closes.getTime() || !this.d.budget.status(now).acceptingNew) refusal = COPY.closed
-    // A profile failure is transient: no answer now; the request re-surfaces and is retried.
-    else if (gate(await this.d.chat.profile(did), now) !== 'ok') refusal = COPY.gateRefused
-    if (refusal !== null) {
-      await this.bestEffort(() => this.d.chat.send(convoId, refusal))
-      await this.bestEffort(() => this.d.chat.leave(convoId))
-      log.event(refusal === COPY.closed ? 'refused_closed' : 'refused_gate')
-      return
-    }
-    let pid: string
-    try {
-      pid = this.d.db.transaction(() => {
-        const id = this.d.participants.create(did, convoId, now).id
-        this.outbox.enqueue(id, { text: COPY.welcome(this.d.copy) }, now)
-        this.outbox.enqueue(id, { text: this.d.linkFor(id, 'intake') }, now)
-        if (messageId !== null) this.inbound.consume(id, messageId, now)
-        return id
-      })()
-    } catch (e) {
-      if (e instanceof AlreadyParticipating) return
-      throw e
-    }
-    pass.arrived.add(convoId)
-    await this.bestEffort(() => this.d.chat.accept(convoId))
-    log.event('participant_started', { pid: pidTag(pid) })
-  }
-
   // ---- slots and turns ----
 
-  /** Fill free slots FIFO (until GRACE_ENDS), then give everyone waiting for a first turn their begin. */
-  private async schedule(now: number): Promise<void> {
-    if (now < this.d.window.graceEnds.getTime()) {
-      const free = MAX_ACTIVE - this.slots.active(now)
-      for (const pid of this.slots.queued().slice(0, Math.max(0, free))) {
-        this.d.participants.setQueued(pid, false)
-        this.d.participants.touch(pid, now)
-        log.event('participant_promoted', { pid: pidTag(pid) })
-      }
+  /**
+   * Every path to a slot goes through admit(): kick, the line, and warmup participants found waiting
+   * for a first turn (a crash between intake and kick). A first turn needs the window still in grace,
+   * the budget still accepting new interviews, nobody ahead in line and a free slot. A participant who
+   * can never start (budget closed, or GRACE_ENDS passed) is told and discarded: all we hold is their
+   * intake. A queued participant who already started (back after 48 h idle) just gets the slot back,
+   * and after GRACE_ENDS goes on to strike.
+   */
+  private async admit(pid: string, now: number): Promise<void> {
+    let p
+    try {
+      p = this.d.participants.get(pid)
+    } catch {
+      return
     }
-    await Promise.all(this.slots.awaitingBegin().map((pid) => this.begin(pid, now)))
+    const started = this.slots.started(pid)
+    const afterGrace = now >= this.d.window.graceEnds.getTime()
+    if (!started) {
+      if (p.section !== 'warmup') return // not past intake
+      if (afterGrace || !this.d.budget.status(now).acceptingNew) {
+        log.event('closed_before_start', { pid: pidTag(pid) })
+        return this.discardNow(pid, COPY.closedBeforeStart)
+      }
+      if (!p.queued && this.meta(admittedKey(pid)) !== null) return this.begin(pid, now) // admitted; begin pending
+    } else if (!p.queued) return
+    if (!afterGrace && this.mustWait(pid, p.queued, now)) {
+      if (!p.queued) this.enqueueInLine(pid, now)
+      return
+    }
+    this.d.db.transaction(() => {
+      this.d.participants.setQueued(pid, false)
+      this.d.participants.touch(pid, now)
+      if (!started) this.setMeta(admittedKey(pid), '1')
+    })()
+    if (p.queued) log.event('participant_promoted', { pid: pidTag(pid) })
+    if (!started) return this.begin(pid, now)
+    if (afterGrace && PRE_STRIKE.includes(p.section) && !this.inbound.pending(pid)) {
+      await this.run(pid, now, () => this.d.engine.forceStrike(pid, null, now), [])
+    }
+  }
+
+  /** Someone is ahead in line, or every slot is taken. */
+  private mustWait(pid: string, queued: boolean, now: number): boolean {
+    const line = this.slots.queued()
+    const ahead = queued ? line.indexOf(pid) : line.length
+    return ahead > 0 || this.slots.active(now, pid) >= MAX_ACTIVE
+  }
+
+  /** The line, FIFO, then anyone past intake still waiting for a first turn. */
+  private async schedule(now: number): Promise<void> {
+    for (const pid of this.slots.queued()) await this.admit(pid, now)
+    for (const pid of this.slots.awaitingBegin()) await this.admit(pid, now)
   }
 
   private enqueueInLine(pid: string, now: number): void {
@@ -285,60 +245,64 @@ export class Loop {
 
   private async begin(pid: string, now: number): Promise<void> {
     if ((this.retryAt.get(pid) ?? 0) > now) return
+    if (await this.run(pid, now, () => this.d.engine.begin(pid, now), [])) this.retryAt.delete(pid)
+    else this.retryAt.set(pid, now + RETRY_MS)
+  }
+
+  /** Compute, resolve links, apply. False if it threw (logged). A false from apply (stale) sends nothing. */
+  private async run(pid: string, now: number, compute: () => Promise<Effects>, ids: number[]): Promise<boolean> {
     try {
-      const e = await this.d.engine.begin(pid, now)
-      this.d.engine.apply(pid, this.resolve(pid, e), [])
-      this.retryAt.delete(pid)
+      const e = await compute()
+      // Never speculative (R17): handle may act ("yes" in strike redacts), so act on what it returns.
+      if (e.struck) this.inbound.resetGuard(pid)
+      if (e.discard) {
+        await this.discardNow(pid, COPY.stopDone)
+        return true
+      }
+      this.d.engine.apply(pid, this.resolve(pid, e), ids)
+      return true
     } catch (err) {
-      this.retryAt.set(pid, now + RETRY_MS)
       log.error('turn_failed', err, { pid: pidTag(pid) })
+      return false
     }
   }
 
-  /** One turn for one participant: every unprocessed inbound message, joined, in one engine call. */
+  /** One turn for one participant: unprocessed inbound, joined (up to MAX_TURN_GRAPHEMES), in one engine call. */
   private async turn(pid: string, now: number): Promise<void> {
+    let p
     try {
-      const p = this.d.participants.get(pid)
-      // Waiting in line, or the first turn hasn't happened: the inbound waits.
-      if (p.queued || (p.section === 'warmup' && this.slots.awaitingBegin().includes(pid))) return
-      const afterGrace = now >= this.d.window.graceEnds.getTime()
-      if (!afterGrace && SECTION_ORDER.includes(p.section) && now - p.lastActiveAt >= IDLE_MS && this.slots.active(now) >= MAX_ACTIVE) {
-        this.enqueueInLine(pid, now) // back after giving up the slot, and it's busy
-        return
-      }
-      if (this.inbound.turnsSince(pid, now - HOUR_MS) >= TURNS_PER_HOUR) {
-        log.event('rate_limited', { pid: pidTag(pid) })
-        return
-      }
-      const batch = this.inbound.take(pid, now)
-      if (!batch) return
-      const text = batch.map((m) => m.text).join('\n\n')
-      const ids = batch.map((m) => m.id)
-      // Never speculative (R17): this call may act ("yes" in strike redacts).
-      const e = afterGrace ? await this.d.engine.forceStrike(pid, text, now) : await this.d.engine.handle(pid, text, now)
-      if (e.discard) return await this.stopConfirmed(pid)
-      // False: stale effects (already applied); send nothing.
-      this.d.engine.apply(pid, this.resolve(pid, e), ids)
+      p = this.d.participants.get(pid)
+    } catch {
+      return
+    }
+    // Waiting in line, or the first turn hasn't happened: the inbound waits.
+    if (p.queued || (p.section === 'warmup' && !this.slots.started(pid))) return
+    const afterGrace = now >= this.d.window.graceEnds.getTime()
+    if (!afterGrace && SECTION_ORDER.includes(p.section) && now - p.lastActiveAt >= IDLE_MS && this.mustWait(pid, false, now)) {
+      this.enqueueInLine(pid, now) // back after giving up the slot, and it's busy
+      return
+    }
+    if (this.inbound.turnsSince(pid, now - HOUR_MS) >= TURNS_PER_HOUR) {
+      if (!this.limited.has(pid)) log.event('rate_limited', { pid: pidTag(pid) })
+      this.limited.add(pid)
+      return
+    }
+    this.limited.delete(pid)
+    const all = this.inbound.take(pid, now)
+    if (!all) return
+    const batch = [all[0]!]
+    for (let i = 1, n = graphemes(all[0]!.text); i < all.length; i++) {
+      n += 2 + graphemes(all[i]!.text)
+      if (n > MAX_TURN_GRAPHEMES) break
+      batch.push(all[i]!)
+    }
+    const text = batch.map((m) => m.text).join('\n\n')
+    const ok = await this.run(pid, now, () => (afterGrace ? this.d.engine.forceStrike(pid, text, now) : this.d.engine.handle(pid, text, now)), batch.map((m) => m.id))
+    // On failure the lease stays and expires: the retry waits instead of hammering a failing model.
+    if (ok) {
       this.inbound.release(pid)
       log.event('turn_sent', { pid: pidTag(pid) })
-    } catch (err) {
-      // The lease stays and expires: the retry waits LEASE_MS instead of hammering a failing model.
-      log.error('turn_failed', err, { pid: pidTag(pid) })
     }
-  }
-
-  /**
-   * "stop" confirmed (R17): the data goes first, so the confirmation can never outlive a failed
-   * discard. COPY.stopDone is then sent directly (the outbox went with the data), and the convo is left
-   * last, because a bot that has left a convo can no longer send to it.
-   */
-  private async stopConfirmed(pid: string): Promise<void> {
-    const convoId = this.d.participants.convoId(pid)
-    this.d.participants.discard(pid)
-    this.retryAt.delete(pid)
-    log.event('discarded', { pid: pidTag(pid) })
-    await this.bestEffort(() => this.d.chat.send(convoId, COPY.stopDone))
-    await this.bestEffort(() => this.d.chat.leave(convoId))
   }
 
   private resolve(pid: string, e: Effects): Effects {
@@ -366,9 +330,11 @@ export class Loop {
         try {
           await this.d.chat.send(convoId, text)
         } catch (err) {
-          log.error('chat_error', err, { pid: pidTag(pid) })
+          if (!this.sendFailing.has(pid)) log.error('chat_error', err, { pid: pidTag(pid) })
+          this.sendFailing.add(pid)
           break
         }
+        this.sendFailing.delete(pid)
         this.outbox.markSent(row.id, now)
       }
     }
@@ -379,14 +345,6 @@ export class Loop {
       return this.outbox.next(pid)
     } catch {
       return null // the participant was discarded mid-drain
-    }
-  }
-
-  private async bestEffort(fn: () => Promise<unknown>): Promise<void> {
-    try {
-      await fn()
-    } catch (err) {
-      log.error('chat_error', err)
     }
   }
 

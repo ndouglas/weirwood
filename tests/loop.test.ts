@@ -84,9 +84,11 @@ async function join(w: World, i: number, now = T0): Promise<{ pid: string; convo
 }
 
 // Keep test output pristine; the logging test installs its own capture.
+let stdout: ReturnType<typeof vi.spyOn>
 beforeEach(() => {
-  vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as typeof process.stdout.write)
+  stdout = vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as typeof process.stdout.write)
 })
+const logged = (event: string) => stdout.mock.calls.filter((c: unknown[]) => String(c[0]).includes(`"event":"${event}"`)).length
 afterEach(() => vi.restoreAllMocks())
 
 describe('Loop: arrivals', () => {
@@ -119,6 +121,10 @@ describe('Loop: arrivals', () => {
     expect(rows).toEqual([{ processed_at: T0, n: 0 }])
     await w.loop.tick(T0)
     expect(w.sentTo('c1')).toHaveLength(2)
+    // Before intake is done, a message gets the intake link again.
+    w.chat.queueEvents([w.message('c1', 'did:plc:new', 'where was that form?')])
+    await w.loop.tick(T0 + MIN)
+    expect(w.sentTo('c1').at(-1)).toBe('https://w.test/intake/tok2')
   })
 
   it('refuses a sender after windowCloses with COPY.closed; no participant row exists', async () => {
@@ -156,6 +162,78 @@ describe('Loop: arrivals', () => {
     await w.loop.tick(T0)
     expect(w.sentTo('c-b')).toEqual([COPY.closed])
     expect(w.count('participants')).toBe(0)
+  })
+
+  it('tells a sender before WINDOW_OPENS that it is not open yet, and stores nothing', async () => {
+    const w = world()
+    const early = WINDOW.opens.getTime() - MIN
+    await ready(w, early)
+    w.chat.setProfile('did:plc:early', OLD)
+    w.chat.queueEvents([w.message('c-e', 'did:plc:early', 'hi')])
+    await w.loop.tick(early)
+    expect(w.sentTo('c-e')).toEqual([COPY.notOpenYet])
+    expect(w.count('participants')).toBe(0)
+  })
+
+  it('refuses once even when leaving fails: later passes only retry the leave', async () => {
+    const w = world()
+    await ready(w)
+    w.chat.setProfile('did:plc:young', { createdAt: new Date(T0 - DAY), postsCount: 100 })
+    const leave = vi.spyOn(w.chat, 'leave').mockRejectedValue(new Error('nope'))
+    const profile = vi.spyOn(w.chat, 'profile')
+    w.chat.queueEvents([w.message('c-y', 'did:plc:young', 'hi')])
+    await w.loop.tick(T0)
+    w.chat.queueEvents([{ kind: 'begin', convoId: 'c-y' }])
+    await w.loop.tick(T0 + MIN)
+    w.chat.queueEvents([w.message('c-y', 'did:plc:young', 'hello?')])
+    await w.loop.tick(T0 + 2 * MIN)
+    expect(w.sentTo('c-y')).toEqual([COPY.gateRefused])
+    expect(profile).toHaveBeenCalledTimes(1)
+    expect(leave).toHaveBeenCalledTimes(3)
+    expect(w.count('participants')).toBe(0)
+  })
+
+  it("welcomes once when the sender's messages span two pages of one drain", async () => {
+    const w = world()
+    await ready(w)
+    w.chat.setProfile('did:plc:pg', OLD)
+    w.chat.setMembers('c-pg', ['did:plc:pg'])
+    const a = w.message('c-pg', 'did:plc:pg', 'hi')
+    const b = w.message('c-pg', 'did:plc:pg', 'are you there?')
+    vi.spyOn(w.chat, 'pollLog')
+      .mockResolvedValueOnce({ events: [a], cursor: 'p1', more: true })
+      .mockResolvedValueOnce({ events: [b], cursor: 'p2', more: false })
+    await w.loop.tick(T0)
+    await w.loop.tick(T0 + MIN)
+    expect(w.sentTo('c-pg')).toHaveLength(2)
+    expect(w.links).toHaveLength(1)
+  })
+
+  it('does not advance the cursor past a message it failed to persist', async () => {
+    const w = world()
+    await ready(w)
+    const { convo } = await join(w, 1)
+    const cursor = () => (w.db.prepare("SELECT value FROM meta WHERE key = 'loop:cursor'").get() as { value: string }).value
+    const before = cursor()
+    vi.spyOn(w.keys, 'seal').mockImplementationOnce(() => {
+      throw new Error('disk full')
+    })
+    const poll = vi.spyOn(w.chat, 'pollLog')
+    w.chat.queueEvents([w.message(convo, 'did:plc:p1', 'hello')])
+    await w.loop.tick(T0 + MIN)
+    expect(cursor()).toBe(before)
+    await w.loop.tick(T0 + 2 * MIN)
+    expect(poll).toHaveBeenLastCalledWith(before)
+  })
+
+  it('leaves a convo with no other members', async () => {
+    const w = world()
+    await ready(w)
+    w.chat.setMembers('c-0', [])
+    w.chat.queueEvents([{ kind: 'begin', convoId: 'c-0' }])
+    await w.loop.tick(T0)
+    expect(w.chat.left).toEqual(['c-0'])
+    expect(w.chat.sent).toEqual([])
   })
 
   it('ignores and leaves group convos', async () => {
@@ -298,6 +376,7 @@ describe('Loop: turns (Review Focus 2)', () => {
     expect(pending()).toBe(1)
     await w.loop.tick(T0 + 60 * MIN)
     expect(pending()).toBe(1)
+    expect(logged('rate_limited')).toBe(1) // a transition, not every tick
     await w.loop.tick(T0 + 61 * MIN + 1)
     expect(pending()).toBe(0)
     expect(w.model.requests.length - calls0).toBe(31)
@@ -312,7 +391,7 @@ describe('Loop: turns (Review Focus 2)', () => {
     let t = T0
     const say = async (text: string) => {
       w.chat.queueEvents([w.message(convo, 'did:plc:p1', text)])
-      await w.loop.tick((t += MIN))
+      await w.loop.tick((t += 20_000))
     }
     await say('ping')
     await say('pong')
@@ -322,12 +401,62 @@ describe('Loop: turns (Review Focus 2)', () => {
     await say('ping')
     await say('pong')
     expect(w.model.requests.length - calls0).toBe(3)
+    // One content-free notice when the pause starts, not one per dropped message.
+    expect(w.sentTo(convo).filter((x) => x === COPY.loopPaused)).toHaveLength(1)
     await say('something new')
     expect(w.model.requests.length - calls0).toBe(4)
     // The guard state is content-free.
     const meta = JSON.stringify(w.db.prepare('SELECT key, value FROM meta').all())
     expect(meta).not.toMatch(/ping|pong|something/)
     expect(meta).toContain(pid)
+  })
+
+  it('loop guard: the same answer four times over minutes is a human, not a loop', async () => {
+    const w = world()
+    await ready(w)
+    const { convo } = await join(w, 1)
+    const calls0 = w.model.requests.length
+    for (let i = 1; i <= 4; i++) {
+      w.chat.queueEvents([w.message(convo, 'did:plc:p1', '4')])
+      await w.loop.tick(T0 + i * MIN)
+    }
+    expect(w.model.requests.length - calls0).toBe(4)
+    expect(w.sentTo(convo)).not.toContain(COPY.loopPaused)
+  })
+
+  it('a confirmed strike clears the loop guard hashes', async () => {
+    const w = world({
+      wrap: (e) => ({
+        handle: async (pid, text, now) => ({ ...(await e.handle(pid, text, now)), ...(text === 'yes' ? { struck: true } : {}) }),
+        begin: (pid, now) => e.begin(pid, now),
+        forceStrike: (pid, text, now) => e.forceStrike(pid, text, now),
+        apply: (pid, eff, ids) => e.apply(pid, eff, ids),
+      }),
+    })
+    await ready(w)
+    const { pid, convo } = await join(w, 1)
+    const guard = () => w.db.prepare('SELECT 1 FROM meta WHERE key = ?').get(`loop:guard:${pid}`)
+    w.chat.queueEvents([w.message(convo, 'did:plc:p1', 'something')])
+    await w.loop.tick(T0 + MIN)
+    expect(guard()).toBeDefined()
+    w.chat.queueEvents([w.message(convo, 'did:plc:p1', 'yes')])
+    await w.loop.tick(T0 + 2 * MIN)
+    expect(guard()).toBeUndefined()
+  })
+
+  it('caps one turn at 4000 graphemes of joined text; the rest waits for the next turn', async () => {
+    const w = world()
+    await ready(w)
+    const { convo } = await join(w, 1)
+    const calls0 = w.model.requests.length
+    w.chat.queueEvents([1, 2, 3, 4, 5].map((i) => w.message(convo, 'did:plc:p1', String(i).repeat(1000))))
+    await w.loop.tick(T0 + MIN)
+    const lastText = () => (w.model.requests.at(-1) as TurnRequest).history.filter((t) => t.role === 'participant').at(-1)!.text
+    expect(w.model.requests.length - calls0).toBe(1)
+    expect(lastText()).toBe(['1', '2', '3'].map((d) => d.repeat(1000)).join('\n\n'))
+    await w.loop.tick(T0 + 2 * MIN)
+    expect(w.model.requests.length - calls0).toBe(2)
+    expect(lastText()).toBe(['4', '5'].map((d) => d.repeat(1000)).join('\n\n'))
   })
 
   it('after graceEnds, an inbound message in an interview section jumps to strike', async () => {
@@ -371,6 +500,77 @@ describe('Loop: concurrency', () => {
     // Promoted: begin's first turn is sent, then the held message is answered.
     expect(w.model.requests.length).toBe(calls20 + 2)
     expect(w.sentTo(x.convo).slice(-2)).toEqual([`reply ${calls20 + 1}`, `reply ${calls20 + 2}`])
+  })
+
+  it('a participant in warmup that was never kicked is still held to the cap (schedule/kick race)', async () => {
+    const w = world()
+    await ready(w)
+    for (let i = 1; i <= 20; i++) await join(w, i)
+    const calls = w.model.requests.length
+    const did = 'did:plc:racer'
+    w.chat.setProfile(did, OLD)
+    w.chat.queueEvents([w.message('c-race', did, 'hi')])
+    await w.loop.tick(T0)
+    const pid = w.participants.byDid(did)!.id
+    w.participants.setIntake(pid, {}, false)
+    w.participants.setSection(pid, 'warmup') // the web layer crashed before kick
+    await w.loop.tick(T0)
+    expect(w.model.requests.length).toBe(calls)
+    expect(w.participants.get(pid).queued).toBe(true)
+    expect(w.sentTo('c-race').at(-1)).toBe(COPY.queued(1))
+    await w.loop.kick(pid, T0) // the late kick changes nothing
+    expect(w.model.requests.length).toBe(calls)
+  })
+
+  it('a first turn waits on the budget: kicked after it closes to new interviews, the participant is told and discarded', async () => {
+    const w = world()
+    await ready(w)
+    const did = 'did:plc:late'
+    w.chat.setProfile(did, OLD)
+    w.chat.queueEvents([w.message('c-late', did, 'hi')])
+    await w.loop.tick(T0)
+    const pid = w.participants.byDid(did)!.id
+    w.participants.setIntake(pid, {}, false)
+    w.participants.setSection(pid, 'warmup')
+    w.db.prepare('INSERT INTO ledger (day, usd) VALUES (?, ?)').run('2027-01-01', 255)
+    await w.loop.kick(pid, T0)
+    expect(w.model.requests).toHaveLength(0)
+    expect(w.sentTo('c-late').at(-1)).toBe(COPY.closedBeforeStart)
+    expect(w.count('participants')).toBe(0)
+    expect(w.chat.left).toEqual(['c-late'])
+  })
+
+  it('a queued participant promoted after the budget closes is told and discarded, not started', async () => {
+    const w = world()
+    await ready(w)
+    const ps = []
+    for (let i = 1; i <= 20; i++) ps.push(await join(w, i))
+    const x = await join(w, 21)
+    const calls = w.model.requests.length
+    w.db.prepare('INSERT INTO ledger (day, usd) VALUES (?, ?)').run('2027-01-01', 255)
+    await w.loop.tick(T0 + 48 * HOUR)
+    expect(w.model.requests.length).toBe(calls)
+    expect(w.sentTo(x.convo).at(-1)).toBe(COPY.closedBeforeStart)
+    expect(() => w.participants.get(x.pid)).toThrow()
+  })
+
+  it('at GRACE_ENDS, queued participants without turns are told and discarded; with turns, they go to strike', async () => {
+    const w = world()
+    await ready(w)
+    const ps = []
+    for (let i = 1; i <= 20; i++) ps.push(await join(w, i))
+    const fresh = await join(w, 21)
+    const started = ps[0]!.pid
+    w.participants.setQueued(started, true) // came back idle into a full house
+    const calls = w.model.requests.length
+    const late = WINDOW.graceEnds.getTime() + MIN
+    await w.loop.tick(late)
+    expect(w.model.requests.length).toBe(calls)
+    expect(w.sentTo(fresh.convo).at(-1)).toBe(COPY.closedBeforeStart)
+    expect(() => w.participants.get(fresh.pid)).toThrow()
+    const s = w.participants.get(started)
+    expect([s.queued, s.section]).toEqual([false, 'strike'])
+    expect(w.sentTo('convo-1').at(-1)).toBe(COPY.strikePrompt)
   })
 
   it('a second queued participant is told position 2', async () => {

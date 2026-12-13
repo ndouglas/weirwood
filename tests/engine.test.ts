@@ -394,6 +394,7 @@ describe('Engine: strike', () => {
     s.db.prepare('UPDATE outbox SET sent_at = ?').run(T0)
     const yes = await s.say('yes')
     expect(yes.outbound).toEqual([{ text: COPY.strikeDone }])
+    expect(yes.struck).toBe(true)
     const all = s.transcript.all(s.pid)
     expect(all.some((t) => t.text.includes('Alice'))).toBe(false)
     expect(all.some((t) => t.text === 'my boss [struck] and I hate my job')).toBe(true)
@@ -627,6 +628,16 @@ describe('Engine: forceStrike (after GRACE_ENDS)', () => {
       ['participant', 'still here', 'warmup'],
       ['interviewer', COPY.strikePrompt, 'strike'],
     ])
+  })
+  it('with no message, sends just the strike prompt (and nothing outside the pre-strike sections)', async () => {
+    const s = setup({ script: () => ({ sidecar: { sectionDone: false, captured: {} } }) })
+    await s.begin()
+    const e = await s.engine.forceStrike(s.pid, null, T0)
+    expect(texts(e)).toEqual([COPY.strikePrompt])
+    expect(s.engine.apply(s.pid, e, [])).toBe(true)
+    s.checkR15()
+    expect(s.section()).toBe('strike')
+    expect((await s.engine.forceStrike(s.pid, null, T0)).outbound).toEqual([])
   })
   it('still honours stop, and behaves like handle outside the pre-strike sections', async () => {
     const s = setup({ script: () => ({ sidecar: { sectionDone: false, captured: {} } }) })

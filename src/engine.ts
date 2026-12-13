@@ -49,6 +49,8 @@ export type Effects = {
   stopAt?: number | null
   pendingStrike?: Span[] | null
   begin?: boolean
+  /** A strike was confirmed and redacted in handle(): the loop clears anything derived from past messages. */
+  struck?: boolean
 }
 
 export type EngineDeps = {
@@ -124,10 +126,12 @@ export class Engine {
   /**
    * After GRACE_ENDS (the loop decides when): a message in a pre-strike section goes straight to
    * strike, with no model call. "stop" still works, and other sections behave as in handle().
+   * `text` null (no message: the loop moving a waiting participant along) sends just the strike prompt.
    */
-  async forceStrike(pid: string, text: string, now: number): Promise<Effects> {
+  async forceStrike(pid: string, text: string | null, now: number): Promise<Effects> {
     const p = this.d.participants.get(pid)
-    if (!PRE_STRIKE.includes(p.section) || normalize(text) === 'stop') return this.handle(pid, text, now)
+    if (!PRE_STRIKE.includes(p.section)) return text === null ? { now, turns: [], outbound: [] } : this.handle(pid, text, now)
+    if (text !== null && normalize(text) === 'stop') return this.handle(pid, text, now)
     const e = toStrike(p.section, text, now)
     return this.state.stopAt(pid) !== null ? { ...e, stopAt: null } : e
   }
@@ -197,7 +201,7 @@ export class Engine {
         // participant has answered them: drop them all so redact's VACUUM scrubs them too.
         this.outbox.deleteAll(p.id)
         this.d.transcript.redact(p.id, pending)
-        return { now, turns: pair(COPY.strikeDone), outbound: say(COPY.strikeDone), pendingStrike: null }
+        return { now, turns: pair(COPY.strikeDone), outbound: say(COPY.strikeDone), pendingStrike: null, struck: true }
       }
       if (answer === 'no') return { now, turns: pair(COPY.strikeAgain), outbound: say(COPY.strikeAgain), pendingStrike: null }
       // Anything else, "done" included, gets the question again: a pending cut is never dropped silently.
@@ -291,9 +295,9 @@ export class Engine {
 }
 
 /** The participant's message in section `s`, then the strike prompt: straight to strike (ceiling, or after grace). */
-function toStrike(s: Section, text: string, now: number): Effects {
+function toStrike(s: Section, text: string | null, now: number): Effects {
   const turns: NewTurn[] = [
-    { role: 'participant', text, section: s },
+    ...(text === null ? [] : [{ role: 'participant' as const, text, section: s }]),
     { role: 'interviewer', text: COPY.strikePrompt, section: 'strike' },
   ]
   return { now, turns, section: 'strike', outbound: say(COPY.strikePrompt) }

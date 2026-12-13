@@ -27,6 +27,10 @@ export class Slots {
     return (this.db.prepare('SELECT id FROM participants WHERE queued = 1 ORDER BY last_active_at, rowid').all() as { id: string }[]).map((r) => r.id)
   }
 
+  started(pid: string): boolean {
+    return this.db.prepare('SELECT 1 FROM turns WHERE participant_id = ? LIMIT 1').get(pid) !== undefined
+  }
+
   /** Participants past intake whose first turn hasn't happened yet (kicked, promoted, or begin deferred or failed). */
   awaitingBegin(): string[] {
     const rows = this.db

@@ -44,6 +44,9 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...base, DELETE_BY: undefined })).toThrow(/DELETE_BY/)
     expect(() => loadConfig({ ...base, DELETE_BY: 'someday' })).toThrow(/DELETE_BY/)
   })
+  it('rejects a non-integer port without echoing the value', () => {
+    expect(() => loadConfig({ ...base, PORT: 'secret-ish' })).toThrow(/^PORT must be an integer$/)
+  })
   it('rejects unparseable dates without echoing the value', () => {
     expect(() => loadConfig({ ...base, WINDOW_OPENS: 'next tuesday' })).toThrow(/WINDOW_OPENS/)
   })

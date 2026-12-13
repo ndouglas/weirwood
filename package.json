@@ -5,8 +5,8 @@
   "type": "module",
   "engines": { "node": ">=24" },
   "scripts": {
-    "dev": "tsx watch src/main.ts",
-    "start": "node dist/main.js",
+    "dev": "tsx watch src/cli.ts serve",
+    "start": "node dist/cli.js serve",
     "build": "tsc -p tsconfig.json && cp src/db/schema.sql dist/db/schema.sql && mkdir -p dist/guide && cp src/guide/*.md dist/guide/ && mkdir -p dist/analysis && cp src/analysis/*.md dist/analysis/",
     "test": "vitest run",
     "test:watch": "vitest",

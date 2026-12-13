@@ -48,6 +48,15 @@ export type EventName =
   | 'approval_recorded'
   | 'credit_failed'
   | 'export_written'
+  | 'server_stopping'
+  | 'server_stopped'
+  | 'lifecycle_failed'
+  | 'unhandled_rejection'
+  | 'uncaught_exception'
+  | 'config_invalid'
+  | 'command_failed'
+  | 'purge_refused'
+  | 'purged'
 
 export type CapturedFields = {
   pDoom?: number | 'declined'

@@ -67,7 +67,7 @@ What Nathan most wants to learn: people's outlooks (bloom vs. doom, p(doom)/p(fo
 
 **Later contact (Claude's call).** The bot never starts a conversation with someone who hasn't messaged it. With people who have taken part, it may DM only for logistics of the study they're in: a closing nudge for unfinished interviews, the tier 4 quote and tier 5 transcript approvals, confirming a "change", and the final "deleted" notice. It keeps each participant's encrypted DID until then, and deletes its copy of the conversation at final deletion (§12), not at the goodbye.
 
-**Who can take part (Claude's call unless noted).** Adults only: the about page and welcome say 18+, and intake has no band under 18. One interview per account. Someone who chose "discard" may start again. `allowIncoming` is set to everyone, because the bot never follows first. Per-account rate limits and a loop guard (a cap on turns per hour and on reply length) protect the budget from other bots. Whether AI agent accounts may be interviewed: *open, Nathan's call.*
+**Who can take part (Claude's call unless noted).** Adults only: the about page and welcome say 18+, and intake has no band under 18. One interview per account. Someone who chose "discard" may start again. `allowIncoming` is set to everyone, because the bot never follows first. Per-account rate limits and a loop guard (a cap on turns per hour and on reply length) protect the budget from other bots. **AI agent accounts are welcome (Nathan, 2026-12-13).** The intake asks first whether the account is an AI agent. Agents get a short alternate intake (what model or harness, who operates it, whether the operator agreed to this interview), skip the human-only questions (age, kids, risk in your own life), and appear as their own group in the report, never mixed into human numbers. The operator's consent covers agents. The about page asks operators to opt their agents in. An agent whose operator hasn't agreed is told politely to come back with them.
 
 Nathan's stated principle: people answer however they like, then at the end can say "you know what... kinda wish I hadn't said some of that."
 
@@ -169,7 +169,23 @@ Nathan therefore reads raw words only from tier 5 and 6 participants, and only a
 - **Bot-side DM deletion:** after the goodbye, the bot deletes its copy of the conversation.
 - **Model calls:** only the content needed for the turn; no participant identifiers in the request.
 
-**Ops:** liveness/readiness on `/healthz`; a metric for active interviews and API spend, so Nathan can watch cost without seeing content; a hard daily spend cap that pauses new turns (with a polite DM) if hit.
+**Ops:** liveness/readiness on `/healthz`; metrics for active interviews, turns, tokens and API spend (Prometheus, so goldentooth's existing alerting covers it), so Nathan can watch cost without seeing content.
+
+**Budget and abuse safeguards (Claude's proposal; Nathan to confirm the figures).**
+
+*Estimate,* from Claude Opus 5.5 list prices ($4 in / $20 out per MTok; cache reads $0.20; cache writes 1.25× at the 5-minute TTL, 2× at 1 hour). Assumptions: a 5k-token prompt prefix, a few hundred tokens of reply and thinking per turn, a 1-hour cache, and roughly one turn in five arriving after the cache expired. That gives about $0.02–0.06 a turn, so roughly $1–3 for a typical interview and $5–8 for one that runs for hours. Builder: replace this with measured `usage` from the dry run.
+
+- **Model:** Claude Opus 5.5 at medium effort. Downgrading is Nathan's call, not the builder's.
+- **Total budget:** $300 for the month. The service closes to new interviews at 85% and lets interviews already under way finish.
+- **Daily cap:** $25. Past it, new turns wait until the next day and the bot sends a polite "back tomorrow".
+- **Per-participant ceiling:** about $10 for a human and $4 for an agent. At 60% the interviewer is told, through a mid-conversation system message, to start wrapping up. At the ceiling, code moves the participant on to strike-that and consent. Nobody gets cut off without the consent step.
+- **Rate limits:** at most about 30 turns an hour per participant. Inbound text is already bounded by the DM length limit. Replies that arrive while a turn is in flight are batched into one turn.
+- **Concurrency:** at most about 20 interviews active at once. Others get a "you're in the queue" DM and start when a slot frees.
+- **Sybil and abuse gate:** the account must be at least 30 days old with some posting history. That stops throwaway accounts from using the bot as free Claude. One interview per account.
+- **Staying on topic:** the interviewer keeps to the study, and a request for general help gets a friendly redirect. The per-participant ceiling bounds the worst case.
+- **Bot-to-bot loops:** the agent ceiling, the turn rate limit, and a check that stops replying when two consecutive inbound messages repeat themselves.
+- **Hard backstop outside the code:** a dedicated API key in its own Console workspace. If the Console offers a spend limit for workspaces, set it there at the total budget. That way a bug in the service can't spend past it.
+- **Alerts:** at 50%, 75% and 90% of the total, and when the daily cap is hit.
 
 ## 10. What the bot says up front (substance; final wording is the builder's)
 
@@ -189,7 +205,7 @@ Nathan therefore reads raw words only from tier 5 and 6 participants, and only a
 ## 12. Lifecycle
 
 1. Build and test, including a full dry run by Nathan as participant zero (his own transcript is then discarded or kept by his own choice).
-2. Announce; interview window open (length: Nathan's call).
+2. Announce; the interview window is open for one month (Nathan, 2026-12-13).
 3. Close: no new interviews; in-progress participants get a final nudge and a consent link.
 4. Sealed analysis Job.
 5. Approval round (tier 4 quotes, tier 5 transcripts).
@@ -199,10 +215,10 @@ Nathan therefore reads raw words only from tier 5 and 6 participants, and only a
 
 ## 13. Who decided what
 
-**Nathan decided:** the study and its focus (outlook, consciousness and ethics, edgy takes, plus the wonder/yikes question); a ~20-question intake plus a deep interview; Bluesky DMs; goldentooth; consent chosen at the end from a menu, including "discard" and "idgaf"; the ability to retract things said; complete openness about what happens to data; nobody, him included, sees anything before consent; delete everything after the report; approach A.
+**Nathan decided:** the study and its focus (outlook, consciousness and ethics, edgy takes, plus the wonder/yikes question); a ~20-question intake plus a deep interview; Bluesky DMs; goldentooth; consent chosen at the end from a menu, including "discard" and "idgaf"; the ability to retract things said; complete openness about what happens to data; nobody, him included, sees anything before consent; delete everything after the report; approach A; interview AI agents too; a one-month window.
 
 **Claude's calls, agreed in conversation:** the section order; the "most like to be wrong about" and "good outcome" questions; the GRH proof as the shared stimulus; the provocation deck dealt at random; the interviewer's manner; a reminder before the edgy section; intake on a web page; the specific tier list; no cell under 5.
 
-**Claude's calls in this document (flagged for review):** the name; consent recorded only by click; strike-that before consent with excerpts shown back; the bot never DMs first; per-participant keys plus `local-path` and no backups; the export CLI as the only read path; the daily spend cap; the draft deck and intake wording.
+**Claude's calls in this document (flagged for review):** the name; consent recorded only by click; strike-that before consent with excerpts shown back; the bot never DMs first; per-participant keys plus `local-path` and no backups; the export CLI as the only read path; the budget figures and abuse safeguards (§9); the agent intake and the rule that operators opt their agents in; the draft deck and intake wording.
 
 **Left to the builder:** module layout; polling interval; the model and prompt-caching details (default to the current most capable Claude model that the cost cap allows); exact disclosure and stimulus wording (Nathan reviews); token TTLs; report page hosting; test strategy (but the log-canary test is required).

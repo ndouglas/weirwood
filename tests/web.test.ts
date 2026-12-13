@@ -360,6 +360,22 @@ describe('metrics', () => {
     for (const p of ['/', '/about', '/intake/x', '/admin']) expect((await m.request(p)).status).toBe(404)
   })
 
+  it('a metrics render error is a 500 logged content-free', async () => {
+    const s = setup()
+    const out: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((c: string) => (out.push(c), true)) as typeof process.stdout.write)
+    try {
+      const m = buildMetricsApp({ render: () => { throw new Error('CANARY-metrics') } } as unknown as typeof s.metrics, () => NOW)
+      const r = await m.request('/metrics')
+      expect(r.status).toBe(500)
+      expect(await r.text()).not.toContain('CANARY')
+    } finally {
+      spy.mockRestore()
+    }
+    expect(out.join('')).toContain('"event":"web_error"')
+    expect(out.join('')).not.toContain('CANARY')
+  })
+
   it('consent counts are monotonic: a later stop or change does not lower them; discard counts as tier discard', async () => {
     const s = setup()
     const m = buildMetricsApp(s.metrics, () => NOW)

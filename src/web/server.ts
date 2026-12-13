@@ -135,6 +135,10 @@ export function buildMetricsApp(metrics: Metrics, clock: () => number = Date.now
   app.get('/metrics', (c) => c.text(metrics.render(clock()), 200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }))
   app.get('/healthz', (c) => c.text('ok'))
   app.notFound((c) => c.text('Not found', 404))
+  app.onError((e, c) => {
+    log.error('web_error', e)
+    return c.text('Something went wrong', 500)
+  })
   return app
 }
 

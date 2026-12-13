@@ -47,6 +47,14 @@ describe('loadConfig', () => {
   it('rejects a non-integer port without echoing the value', () => {
     expect(() => loadConfig({ ...base, PORT: 'secret-ish' })).toThrow(/^PORT must be an integer$/)
   })
+  it('validates TIMEZONE, the two ports and PUBLIC_URL, naming only the variable', () => {
+    expect(() => loadConfig({ ...base, TIMEZONE: 'Mars/Olympus_Mons' })).toThrow(/^TIMEZONE must be an IANA time zone$/)
+    expect(loadConfig({ ...base, TIMEZONE: 'Europe/London' }).timezone).toBe('Europe/London')
+    expect(() => loadConfig({ ...base, PORT: '8080', METRICS_PORT: '8080' })).toThrow(/^METRICS_PORT must differ from PORT$/)
+    expect(() => loadConfig({ ...base, PUBLIC_URL: 'http://weirwood.example.com' })).toThrow(/^PUBLIC_URL must be https/)
+    expect(() => loadConfig({ ...base, PUBLIC_URL: 'not a url secret' })).toThrow(/^PUBLIC_URL must be a URL$/)
+    expect(loadConfig({ ...base, PUBLIC_URL: 'http://localhost:3000/' }).publicUrl).toBe('http://localhost:3000')
+  })
   it('rejects unparseable dates without echoing the value', () => {
     expect(() => loadConfig({ ...base, WINDOW_OPENS: 'next tuesday' })).toThrow(/WINDOW_OPENS/)
   })

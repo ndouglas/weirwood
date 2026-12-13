@@ -52,16 +52,47 @@ function optDate(env: NodeJS.ProcessEnv, key: string): Date | null {
   return v === undefined || v === '' ? null : date(env, key)
 }
 
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+/** An https origin (http only for a local host), without a trailing slash. Links with tokens go out in DMs. */
+function publicUrl(env: NodeJS.ProcessEnv): string {
+  let u: URL
+  try {
+    u = new URL(need(env, 'PUBLIC_URL'))
+  } catch (e) {
+    if (e instanceof ConfigError) throw e
+    throw new ConfigError('PUBLIC_URL', 'must be a URL')
+  }
+  if (!(u.protocol === 'https:' || (u.protocol === 'http:' && LOCAL_HOSTS.has(u.hostname)))) {
+    throw new ConfigError('PUBLIC_URL', 'must be https (http only for localhost)')
+  }
+  return u.href.replace(/\/$/, '')
+}
+
+function timezone(env: NodeJS.ProcessEnv): string {
+  const tz = env.TIMEZONE === undefined || env.TIMEZONE === '' ? 'America/New_York' : env.TIMEZONE
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz })
+  } catch {
+    throw new ConfigError('TIMEZONE', 'must be an IANA time zone')
+  }
+  return tz
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const masterKeyB64 = need(env, 'MASTER_KEY')
   if (Buffer.from(masterKeyB64, 'base64').length !== 32) throw new ConfigError('MASTER_KEY', 'must be base64 for exactly 32 bytes')
   const windowOpens = date(env, 'WINDOW_OPENS')
   const windowCloses = date(env, 'WINDOW_CLOSES')
+  const port = int(env, 'PORT', 3000)
+  const metricsPort = int(env, 'METRICS_PORT', 9464)
+  // 0 means "any free port" (tests): two zeros don't collide.
+  if (port === metricsPort && port !== 0) throw new ConfigError('METRICS_PORT', 'must differ from PORT')
   return {
     dbPath: env.DB_PATH ?? './weirwood.sqlite',
-    port: int(env, 'PORT', 3000),
-    metricsPort: int(env, 'METRICS_PORT', 9464),
-    publicUrl: need(env, 'PUBLIC_URL').replace(/\/$/, ''),
+    port,
+    metricsPort,
+    publicUrl: publicUrl(env),
     botHandle: need(env, 'BOT_HANDLE'),
     botAppPassword: need(env, 'BOT_APP_PASSWORD'),
     anthropicApiKey: need(env, 'ANTHROPIC_API_KEY'),
@@ -71,6 +102,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     graceEnds: optDate(env, 'GRACE_ENDS') ?? new Date(windowCloses.getTime() + 4 * DAY_MS),
     publishedAt: optDate(env, 'PUBLISHED_AT'),
     deleteBy: date(env, 'DELETE_BY'),
-    timezone: env.TIMEZONE ?? 'America/New_York',
+    timezone: timezone(env),
   }
 }

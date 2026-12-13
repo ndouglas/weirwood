@@ -109,7 +109,10 @@ export const analysisAttemptsKey = (pid: string): string => `loop:analysis_attem
  * Each participant gets at most 3 attempts (meta `loop:analysis_attempts:<pid>`, cleaned up by discard).
  */
 export async function runSealedAnalysis(deps: SealedDeps): Promise<{ processed: number }> {
-  if (deps.now() < deps.graceEnds) return { processed: 0 }
+  if (deps.now() < deps.graceEnds) {
+    log.event('analysis_skipped_grace')
+    return { processed: 0 }
+  }
   const cap = deps.totalUsd ?? TOTAL_CAP_USD
   const todo = deps.participants.listByState({ sections: ['done'] }).filter((p) => p.tier !== null && p.tier !== 'discard' && !deps.derived.has(p.id))
   const getAttempts = deps.db.prepare('SELECT value FROM meta WHERE key = ?')

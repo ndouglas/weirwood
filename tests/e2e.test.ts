@@ -11,13 +11,14 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { FakeAnalysisModel } from '../src/analysis/model.js'
 import { FakeChat } from '../src/chat.js'
-import { PURGE_FLAG, run } from '../src/cli.js'
+import { LEAVE_ALL_FLAG, PURGE_FLAG, run } from '../src/cli.js'
 import { loadConfig } from '../src/config.js'
 import { INTAKE_HUMAN, HUMAN_ANSWER } from '../src/guide/guide.js'
 import { LEASE_MS } from '../src/loop/inbound.js'
 import { analyze, approveRound, exportTo, installCrashHandlers, lifecycle, serve, wire, type Service } from '../src/main.js'
 import { FakeModel, type TurnRequest, type TurnResult } from '../src/model.js'
-import { clearHeartbeat, heartbeat, purge, ServeRunning } from '../src/purge.js'
+import { clearHeartbeat, heartbeat, HEARTBEAT_KEY, purge, PurgeAborted, ServeRunning, serveIsLive } from '../src/purge.js'
+import { createServer } from 'node:net'
 
 const MIN = 60_000
 const HOUR = 60 * MIN
@@ -144,10 +145,10 @@ describe('end to end', () => {
           status: 'ok',
           usage,
           derived: {
-            themes: ['ambivalence'],
+            themes: [`ambivalence ${C}-theme`],
             wonderYikes: 'mixed',
-            consciousness: 'unsure',
-            paraphrases: ['wonder and dread together'],
+            consciousness: `unsure ${C}-conscious`,
+            paraphrases: [`wonder and dread together ${C}-para`],
             // The second candidate quotes struck words: it must not survive.
             quoteCandidates: [
               { turnId: keep.id, quote: KEEP },
@@ -232,7 +233,9 @@ describe('end to end', () => {
       await svc.loop.tick(now)
       const approve = linkFor('approve')
       const page = await svc.app.request(`/approve/${approve}`)
-      expect(await page.text()).toContain(`${C}-keep`)
+      const pageText = await page.text()
+      expect(pageText).toContain(`${C}-keep`)
+      expect(pageText).not.toContain(`${C}-struck`)
       const approved = await svc.app.request(`/approve/${approve}`, { method: 'POST', body: form({ q: '0' }) })
       expect(approved.status).toBe(200)
       noCanaryAtRest()
@@ -241,6 +244,8 @@ describe('end to end', () => {
       await exportTo(svc, bundlePath)
       const bundle = readFileSync(bundlePath, 'utf8')
       expect(JSON.parse(bundle).quotes).toEqual([KEEP]) // the pipeline delivered the approved quote
+      expect(bundle).toContain(`${C}-theme`) // derived fields reach the bundle, and only the bundle
+      expect(bundle).toContain(`${C}-para`)
       expect(bundle).not.toContain(STRUCK)
       expect(bundle).not.toContain(`${C}-struck`)
       noCanaryAtRest()
@@ -253,11 +258,12 @@ describe('end to end', () => {
       expect(dbBytes(config.dbPath).length).toBe(before)
 
       // With a fresh serve heartbeat: refused, nothing touched.
-      heartbeat(svc.db, now)
+      heartbeat(svc.db, now, 'other-instance')
       expect(await run(['purge', PURGE_FLAG], e, { chat, clock })).toBe(1)
       expect(svc.participants.listByState()).toHaveLength(1)
-      clearHeartbeat(svc.db)
+      clearHeartbeat(svc.db, 'other-instance')
       svc.db.close()
+      expect(chat.left).not.toContain(convo) // nothing left the DM before the purge
 
       expect(await run(['purge', PURGE_FLAG], e, { chat, clock })).toBe(0)
       for (const s of ['', '-wal', '-shm']) expect(existsSync(config.dbPath + s), s).toBe(false)
@@ -277,19 +283,58 @@ describe('end to end', () => {
 })
 
 describe('purge', () => {
-  it('refuses while serve heartbeats, changing nothing', async () => {
+  const setupPurge = (dir: string) => {
+    const chat = new FakeChat()
+    const svc = wire(loadConfig(env(dir)), { chat, clock: () => T0 })
+    svc.participants.create('did:plc:x', 'convo-x', T0)
+    const deps = () => ({ db: svc.db, dbPath: svc.config.dbPath, participants: svc.participants, chat, now: () => T0 })
+    return { chat, svc, deps }
+  }
+
+  it('refuses while serve heartbeats, changing nothing; a stale heartbeat does not block', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'weirwood-purge-'))
     try {
-      const svc = wire(loadConfig(env(dir)), { chat: new FakeChat(), clock: () => T0 })
-      svc.participants.create('did:plc:x', 'convo-x', T0)
-      heartbeat(svc.db, T0 - 30_000)
-      await expect(purge({ db: svc.db, dbPath: svc.config.dbPath, participants: svc.participants, chat: svc.chat, now: () => T0 })).rejects.toBeInstanceOf(ServeRunning)
+      const { chat, svc, deps } = setupPurge(dir)
+      heartbeat(svc.db, T0 - 30_000, 'serving')
+      await expect(purge(deps())).rejects.toBeInstanceOf(ServeRunning)
       expect(svc.participants.listByState()).toHaveLength(1)
-      // A stale heartbeat (serve died without a graceful stop) doesn't block it.
-      heartbeat(svc.db, T0 - 10 * MIN)
-      const chat = svc.chat as FakeChat
-      expect(await purge({ db: svc.db, dbPath: svc.config.dbPath, participants: svc.participants, chat, now: () => T0 })).toEqual({ participants: 1, left: 1, leaveFailed: 0 })
+      expect(chat.left).toEqual([])
+      heartbeat(svc.db, T0 - 10 * MIN, 'serving') // serve died without a graceful stop
+      expect(await purge(deps())).toEqual({ participants: 1, left: 1, leaveFailed: 0 })
       expect(chat.left).toEqual(['convo-x'])
+      expect(existsSync(svc.config.dbPath)).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('aborts with nothing changed if it cannot log in or list the DMs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weirwood-purge-'))
+    try {
+      const { chat, svc, deps } = setupPurge(dir)
+      chat.failLogin = true
+      await expect(purge(deps())).rejects.toBeInstanceOf(PurgeAborted)
+      chat.failLogin = false
+      chat.listConvoIds = async () => { throw new Error('list down') }
+      await expect(purge(deps())).rejects.toBeInstanceOf(PurgeAborted)
+      expect(svc.participants.listByState()).toHaveLength(1)
+      expect(chat.left).toEqual([])
+      expect(existsSync(svc.config.dbPath)).toBe(true)
+      svc.db.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('leaves the union of DB convos and Bluesky-listed convos; a failed leave is counted, data still goes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weirwood-purge-'))
+    try {
+      const { chat, svc, deps } = setupPurge(dir)
+      svc.participants.create('did:plc:y', 'convo-y', T0)
+      chat.queueEvents([{ kind: 'begin', convoId: 'convo-x' }, { kind: 'begin', convoId: 'convo-orphan' }]) // orphan: its row is already gone
+      chat.failLeave.add('convo-y')
+      expect(await purge(deps())).toEqual({ participants: 2, left: 2, leaveFailed: 1 })
+      expect([...chat.left].sort()).toEqual(['convo-orphan', 'convo-x'])
       expect(existsSync(svc.config.dbPath)).toBe(false)
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -301,6 +346,58 @@ describe('cli', () => {
   it('rejects unknown commands and bad arguments with usage', async () => {
     for (const argv of [['nope'], ['export'], ['purge', '--yes'], ['analyze', 'x']]) expect(await run(argv, {}), argv.join(' ')).toBe(2)
     expect(out).toContain('usage: weirwood')
+  })
+
+  it('refuses a missing database for every command but serve, creating nothing', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weirwood-nodb-'))
+    try {
+      for (const argv of [['analyze'], ['approve-round'], ['export', join(dir, 'b.json')], ['purge', PURGE_FLAG]]) {
+        expect(await run(argv, env(dir), { chat: new FakeChat() }), argv[0]).toBe(1)
+      }
+      expect(existsSync(join(dir, 'weirwood.sqlite'))).toBe(false)
+      expect(existsSync(join(dir, 'b.json'))).toBe(false)
+      expect(out).toContain('no database at DB_PATH')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('purge exits 1 with nothing changed when login fails, and 1 after deleting when a leave fails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weirwood-cli-purge-'))
+    try {
+      const e = env(dir)
+      const svc = wire(loadConfig(e), { chat: new FakeChat() })
+      svc.participants.create('did:plc:x', 'convo-x', T0)
+      svc.db.close()
+      const chat = new FakeChat()
+      chat.failLogin = true
+      expect(await run(['purge', PURGE_FLAG], e, { chat })).toBe(1)
+      expect(out).toContain('nothing was changed')
+      expect(existsSync(join(dir, 'weirwood.sqlite'))).toBe(true)
+      chat.failLogin = false
+      chat.failLeave.add('convo-x')
+      expect(await run(['purge', PURGE_FLAG], e, { chat })).toBe(1)
+      expect(existsSync(join(dir, 'weirwood.sqlite'))).toBe(false)
+      expect(out).toContain('leave-all')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('leave-all leaves every listed DM without a database', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weirwood-leave-'))
+    try {
+      const chat = new FakeChat()
+      chat.queueEvents([{ kind: 'begin', convoId: 'a' }, { kind: 'begin', convoId: 'b' }])
+      expect(await run(['leave-all'], env(dir), { chat })).toBe(2) // needs the flag
+      expect(await run(['leave-all', LEAVE_ALL_FLAG], env(dir), { chat })).toBe(0)
+      expect(chat.left).toEqual(['a', 'b'])
+      expect(existsSync(join(dir, 'weirwood.sqlite'))).toBe(false)
+      chat.failLogin = true
+      expect(await run(['leave-all', LEAVE_ALL_FLAG], env(dir), { chat })).toBe(1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('fails fast on bad config, naming the variable but not its value', async () => {
@@ -328,9 +425,50 @@ describe('serve', () => {
       const m = await get(r.metricsPort, '/metrics')
       expect(m.status).toBe(200)
       expect(await m.text()).toContain('active_interviews 0')
+      // A second instance on the same database refuses while this one heartbeats.
+      const twin = wire(loadConfig(env(dir)), { chat: new FakeChat(), model: new FakeModel([]), clock: () => T0 })
+      await expect(serve(twin)).rejects.toBeInstanceOf(ServeRunning)
+      twin.db.close()
       await r.stop()
       expect(svc.db.open).toBe(false)
       expect(out).toContain('"event":"server_stopped","drained":true')
+      // Its heartbeat went with the graceful stop: a new instance may start.
+      const next = wire(loadConfig(env(dir)), { chat: new FakeChat(), model: new FakeModel([]), clock: () => T0 })
+      await (await serve(next)).stop()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('a failed start leaves no heartbeat behind', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weirwood-serve-'))
+    const blocker = createServer()
+    await new Promise<void>((r) => blocker.listen(0, () => r()))
+    try {
+      const busy = (blocker.address() as { port: number }).port
+      const svc = wire(loadConfig(env(dir, { PORT: '0', METRICS_PORT: String(busy) })), { chat: new FakeChat(), clock: () => T0 })
+      await expect(serve(svc)).rejects.toThrow()
+      expect(serveIsLive(svc.db, T0)).toBe(false)
+      expect(svc.db.prepare('SELECT 1 FROM meta WHERE key = ?').get(HEARTBEAT_KEY)).toBeUndefined()
+      svc.db.close()
+    } finally {
+      blocker.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('stops anyway when the current tick outlasts the grace period (drained:false)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weirwood-serve-'))
+    try {
+      const svc = wire(loadConfig(env(dir)), { chat: new FakeChat(), model: new FakeModel([]), clock: () => T0 })
+      const r = await serve(svc, { shutdownGraceMs: 30 })
+      let release!: () => void
+      const stuck = svc.loop.exclusive(() => new Promise<void>((res) => (release = res)))
+      await r.stop()
+      expect(svc.db.open).toBe(false)
+      expect(out).toContain('"event":"server_stopped","drained":false')
+      release()
+      await stuck
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

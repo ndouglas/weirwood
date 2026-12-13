@@ -10,6 +10,7 @@
 //
 // Never logs content; process-level crash handlers reduce errors to class and code.
 
+import { randomBytes } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 import { serve as listen, type ServerType } from '@hono/node-server'
 import type Database from 'better-sqlite3'
@@ -29,7 +30,7 @@ import { log } from './log.js'
 import { Loop } from './loop.js'
 import { Metrics } from './metrics.js'
 import { AnthropicModel, type InterviewModel } from './model.js'
-import { clearHeartbeat, heartbeat, HEARTBEAT_MS } from './purge.js'
+import { claimHeartbeat, clearHeartbeat, heartbeat, HEARTBEAT_MS, ServeRunning, serveIsLive } from './purge.js'
 import { DerivedStore } from './store/derived.js'
 import { Participants } from './store/participants.js'
 import { Transcript } from './store/transcript.js'
@@ -78,11 +79,16 @@ const timedFetch: typeof fetch = (input, init) => {
   return fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout })
 }
 
-export function wire(config: Config, o: Overrides = {}): Service {
+export function makeChat(config: Config, o: Overrides = {}): Chat {
+  return o.chat ?? new BskyChat({ identifier: config.botHandle, password: config.botAppPassword, fetch: timedFetch })
+}
+
+/** `mustExist`: open an existing database only (every command but serve), never create an empty one. */
+export function wire(config: Config, o: Overrides = {}, opts: { mustExist?: boolean } = {}): Service {
   const clock = o.clock ?? Date.now
-  const db = openDb(config.dbPath)
+  const db = openDb(config.dbPath, { mustExist: opts.mustExist })
   const keys = new Keyring(Buffer.from(config.masterKeyB64, 'base64'))
-  const chat = o.chat ?? new BskyChat({ identifier: config.botHandle, password: config.botAppPassword, fetch: timedFetch })
+  const chat = makeChat(config, o)
   const participants = new Participants(db, keys)
   const transcript = new Transcript(db, participants, keys)
   const derived = new DerivedStore(db, participants, keys)
@@ -168,16 +174,33 @@ function close(server: ServerType): Promise<void> {
 }
 
 /**
- * Logs in, starts the loop, both listeners, the hourly lifecycle (once now, then every hour) and the
- * heartbeat purge checks for. `stop()` is the graceful shutdown: no new ticks, the current one may
- * finish (bounded by SHUTDOWN_GRACE_MS), then the database is closed.
- * Listeners close first.
+ * Starts serving. In order: refuse if another instance's heartbeat is fresh (ServeRunning), log in,
+ * open both listeners, then claim the heartbeat (check and write in one transaction), then start the
+ * loop, the hourly lifecycle (once now, then every hour) and the heartbeat refresh. If any step
+ * fails, whatever was opened is closed and our heartbeat cleared before the error propagates.
+ *
+ * `stop()` is the graceful shutdown: timers cleared, listeners closed (so no new kick or discard
+ * joins the chain), the current tick allowed to finish (bounded by `shutdownGraceMs`), our heartbeat
+ * cleared and the database closed.
  */
-export async function serve(svc: Service): Promise<Running> {
-  await svc.chat.login()
-  heartbeat(svc.db, svc.clock())
-  const web = await listenOn(svc.app, svc.config.port)
-  const metricsServer = await listenOn(svc.metricsApp, svc.config.metricsPort)
+export async function serve(svc: Service, opts: { shutdownGraceMs?: number } = {}): Promise<Running> {
+  const graceMs = opts.shutdownGraceMs ?? SHUTDOWN_GRACE_MS
+  const instance = randomBytes(8).toString('hex')
+  if (serveIsLive(svc.db, svc.clock(), instance)) throw new ServeRunning()
+  const servers: ServerType[] = []
+  let claimed = false
+  try {
+    await svc.chat.login()
+    servers.push(await listenOn(svc.app, svc.config.port))
+    servers.push(await listenOn(svc.metricsApp, svc.config.metricsPort))
+    if (!claimHeartbeat(svc.db, svc.clock(), instance)) throw new ServeRunning()
+    claimed = true
+  } catch (e) {
+    await Promise.all(servers.map(close))
+    if (claimed) clearHeartbeat(svc.db, instance)
+    throw e
+  }
+  const [web, metricsServer] = servers as [ServerType, ServerType]
   svc.loop.start()
   const runLifecycleSafely = () => lifecycle(svc).catch((e: unknown) => log.error('lifecycle_failed', e))
   void runLifecycleSafely()
@@ -185,7 +208,7 @@ export async function serve(svc: Service): Promise<Running> {
     setInterval(() => void runLifecycleSafely(), LIFECYCLE_MS),
     setInterval(() => {
       try {
-        heartbeat(svc.db, svc.clock())
+        heartbeat(svc.db, svc.clock(), instance)
       } catch (e) {
         log.error('persist_failed', e)
       }
@@ -200,20 +223,19 @@ export async function serve(svc: Service): Promise<Running> {
     (stopping ??= (async () => {
       log.event('server_stopping')
       for (const t of timers) clearInterval(t)
-      // Listeners first, so no new kick or discard joins the chain while it drains.
       await Promise.all([close(web), close(metricsServer)])
       let timer: NodeJS.Timeout | undefined
       const drained = await Promise.race([
         svc.loop.stop().then(() => true),
-        new Promise<false>((r) => (timer = setTimeout(() => r(false), SHUTDOWN_GRACE_MS))),
+        new Promise<false>((r) => (timer = setTimeout(() => r(false), graceMs))),
       ])
       clearTimeout(timer)
       // A tick still running after the grace period is abandoned: its lease expires and the next
       // start recomputes it (Review Focus 2). Closing the database under it fails it harmlessly.
       try {
-        clearHeartbeat(svc.db)
+        clearHeartbeat(svc.db, instance)
       } catch {
-        // best effort: a stale heartbeat only makes purge wait out HEARTBEAT_STALE_MS
+        // best effort: a stale heartbeat only delays purge or the next start by HEARTBEAT_STALE_MS
       }
       svc.db.close()
       log.event('server_stopped', { drained })

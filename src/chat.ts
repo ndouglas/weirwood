@@ -23,6 +23,8 @@ export interface Chat {
   profile(did: string): Promise<{ createdAt: Date; postsCount: number }>
   /** DIDs of the convo's members other than the bot (more than one: a group convo). */
   members(convoId: string): Promise<string[]>
+  /** Every convo the bot is in, accepted or requested (for purge and leave-all; never logged). */
+  listConvoIds(): Promise<string[]>
 }
 
 /** Content-free error: the message is only the operation code. Never carries ids, text or the underlying cause. */
@@ -37,6 +39,8 @@ export class ChatError extends Error {
 const MAX_PART_BYTES = 10_000
 /** Cap on listConvoRequests pages per poll. */
 export const MAX_REQUEST_PAGES = 5
+/** Cap on listConvos pages (100 convos a page). */
+export const MAX_CONVO_PAGES = 1000
 /** Cap on getLog pages while seeding. */
 const MAX_SEED_PAGES = 1000
 
@@ -217,6 +221,21 @@ export class BskyChat implements Chat {
     await this.wrap('leave_failed', () => api.leaveConvo({ convoId }))
   }
 
+  async listConvoIds(): Promise<string[]> {
+    const { api } = this.chat()
+    return this.wrap('list_failed', async () => {
+      const ids = new Set<string>()
+      let cursor: string | undefined
+      for (let page = 0; page < MAX_CONVO_PAGES; page++) {
+        const { data } = await api.listConvos({ cursor, limit: 100 })
+        for (const c of data.convos) ids.add(c.id)
+        if (!data.cursor || data.convos.length === 0 || data.cursor === cursor) break
+        cursor = data.cursor
+      }
+      return [...ids]
+    })
+  }
+
   async members(convoId: string): Promise<string[]> {
     const { api, did } = this.chat()
     return this.wrap('members_failed', async () => {
@@ -246,12 +265,24 @@ export class FakeChat implements Chat {
   private convoMembers = new Map<string, string[]>()
   private failSend = false
   private polls = 0
+  /** Convos the bot is in: every convo seen in an event, until left. */
+  private readonly convos = new Set<string>()
+  /** Script: login throws. */
+  failLogin = false
+  /** Script: leaving these convos throws. */
+  readonly failLeave = new Set<string>()
 
-  async login(): Promise<void> {}
+  async login(): Promise<void> {
+    if (this.failLogin) throw new ChatError('login_failed')
+  }
   queueEvents(events: ChatEvent[]): void {
-    for (const e of events) if (e.kind === 'message' && !this.convoMembers.has(e.convoId)) this.convoMembers.set(e.convoId, [e.senderDid])
+    for (const e of events) {
+      if (e.kind === 'message' && !this.convoMembers.has(e.convoId)) this.convoMembers.set(e.convoId, [e.senderDid])
+      this.convos.add(e.convoId)
+    }
     this.queue.push(...events)
   }
+  async listConvoIds(): Promise<string[]> { return [...this.convos] }
   /** Script a convo's other members (by default, the first sender seen in it). */
   setMembers(convoId: string, dids: string[]): void { this.convoMembers.set(convoId, dids) }
   async members(convoId: string): Promise<string[]> { return [...(this.convoMembers.get(convoId) ?? [])] }
@@ -284,7 +315,11 @@ export class FakeChat implements Chat {
     }
     this.sent.push({ convoId, text })
   }
-  async leave(convoId: string): Promise<void> { this.left.push(convoId) }
+  async leave(convoId: string): Promise<void> {
+    if (this.failLeave.has(convoId)) throw new ChatError('leave_failed')
+    this.left.push(convoId)
+    this.convos.delete(convoId)
+  }
   async profile(did: string): Promise<{ createdAt: Date; postsCount: number }> {
     const p = this.profiles.get(did)
     if (!p) throw new ChatError('profile_unavailable')

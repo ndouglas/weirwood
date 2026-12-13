@@ -165,6 +165,28 @@ describe('BskyChat', () => {
     expect(asked.length).toBe(MAX_REQUEST_PAGES)
   })
 
+  it('listConvoIds pages listConvos, dedupes, and fails content-free', async () => {
+    const view = (id: string) => ({ $type: 'chat.bsky.convo.defs#convoView', id, rev: 'r', members: [], muted: false, unreadCount: 0 })
+    const asked: (string | null)[] = []
+    const { chat } = setup({
+      'chat.bsky.convo.listConvos': ({ url }) => {
+        const c = url.searchParams.get('cursor')
+        asked.push(c)
+        if (c === null) return { cursor: 'p1', convos: [view('a'), view('b')] }
+        if (c === 'p1') return { cursor: 'p2', convos: [view('b'), view('c')] }
+        return { convos: [] }
+      },
+    })
+    await chat.login()
+    expect(await chat.listConvoIds()).toEqual(['a', 'b', 'c'])
+    expect(asked).toEqual([null, 'p1', 'p2'])
+    const { chat: broken } = setup({})
+    await broken.login()
+    const err = await broken.listConvoIds().catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ChatError)
+    expect((err as ChatError).code).toBe('list_failed')
+  })
+
   it('splits long sends in order and calls accept/leave', async () => {
     const sent: { convoId: string; text: string }[] = []
     const { chat, calls } = setup({
@@ -253,5 +275,17 @@ describe('FakeChat', () => {
     await expect(f.send('c', 'x')).rejects.toBeInstanceOf(ChatError)
     await f.send('c', 'y')
     expect(f.sent.map((s) => s.text)).toEqual(['hi', 'y'])
+  })
+
+  it('lists convos seen until left, and scripts login and leave failures', async () => {
+    const f = new FakeChat()
+    f.queueEvents([{ kind: 'begin', convoId: 'a' }, { kind: 'message', convoId: 'b', senderDid: 'did:b', messageId: 'm', text: 't', sentAt: new Date(0) }])
+    expect(await f.listConvoIds()).toEqual(['a', 'b'])
+    await f.leave('a')
+    expect(await f.listConvoIds()).toEqual(['b'])
+    f.failLeave.add('b')
+    await expect(f.leave('b')).rejects.toBeInstanceOf(ChatError)
+    f.failLogin = true
+    await expect(f.login()).rejects.toBeInstanceOf(ChatError)
   })
 })

@@ -57,6 +57,11 @@ export type EventName =
   | 'command_failed'
   | 'purge_refused'
   | 'purged'
+  | 'purge_aborted'
+  | 'left_all'
+  | 'serve_refused'
+  | 'db_missing'
+  | 'analysis_skipped_grace'
 
 export type CapturedFields = {
   pDoom?: number | 'declined'

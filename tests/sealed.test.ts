@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { AnthropicAnalysisModel, FakeAnalysisModel, analysisSchema, CODING_PROMPT, type CodeResult } from '../src/analysis/model.js'
 import { runSealedAnalysis, shapeDerived, type Derived } from '../src/analysis/sealed.js'
 import { Budget } from '../src/budget.js'
@@ -234,7 +234,14 @@ describe('runSealedAnalysis guards', () => {
     s.add('paraphrase')
     s.add('numbers')
     const m = new FakeAnalysisModel(() => okDerived())
-    expect((await s.run(m, { graceEnds: 2_000_000 })).processed).toBe(0)
+    const out: string[] = []
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((c: string) => (out.push(c), true)) as typeof process.stdout.write)
+    try {
+      expect((await s.run(m, { graceEnds: 2_000_000 })).processed).toBe(0)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(out.join('')).toContain('"event":"analysis_skipped_grace"')
     expect(m.calls).toHaveLength(0)
     expect((await s.run(m, { graceEnds: 1_000_000 })).processed).toBe(2)
   })

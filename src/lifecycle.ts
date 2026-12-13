@@ -7,6 +7,11 @@
 //                          "we're wrapping up" nudge (awaiting consent: plus a fresh consent link).
 //   from GRACE_ENDS + 3 d: everyone not `done` is discarded with the lifecycle farewell, never stopDone.
 //
+// The web consent POST runs outside the serial chain and can set `done` at any moment, so each
+// participant is re-read right before acting and discards are guarded (`unlessDone`, checked with no
+// await before the delete). A participant who couldn't be nudged before +3 d (queued and never promoted,
+// pending inbound never answered, or a failed strike) is simply discarded then without a nudge.
+//
 // Each step is idempotent: the nudge is recorded in meta under `loop:nudged:<pid>` (cleared with the
 // participant), and discards are discards. It runs inside the Loop's serial chain and makes no model
 // call: forceStrike's strike prompt is code-sent. Never logs content, only pidTag.
@@ -29,18 +34,23 @@ export async function runLifecycle(now: number, d: LifecycleDeps): Promise<void>
   const graceEnds = d.window.graceEnds.getTime()
   if (now < graceEnds) return
   await d.loop.exclusive(async (ops) => {
-    // Re-list inside the chain, so what we act on is current.
-    for (const p of d.participants.listByState()) {
-      if (p.section === 'done') continue
-      const tag = pidTag(p.id)
+    for (const id of d.participants.listByState().map((x) => x.id)) {
+      const tag = pidTag(id)
       try {
+        let p
+        try {
+          p = d.participants.get(id) // fresh: earlier sends awaited, and the web may have changed this one
+        } catch {
+          continue // gone
+        }
+        if (p.section === 'done') continue
         const neverStarted = p.section === 'awaiting_intake' || (p.section === 'warmup' && !ops.started(p.id))
         if (neverStarted) {
           log.event('closed_before_start', { pid: tag })
-          await ops.discard(p.id, COPY.closedBeforeStart)
+          await ops.discard(p.id, COPY.closedBeforeStart, true)
         } else if (now >= graceEnds + UNCONSENTED_AFTER_MS) {
           log.event('unconsented_discard', { pid: tag })
-          await ops.discard(p.id, COPY.unconsentedDiscarded)
+          await ops.discard(p.id, COPY.unconsentedDiscarded, true)
         } else if (!ops.nudged(p.id)) {
           if (p.queued) continue // the tick un-queues and strikes them; the next run nudges
           let section: Section = p.section
@@ -49,7 +59,7 @@ export async function runLifecycle(now: number, d: LifecycleDeps): Promise<void>
             if (!(await ops.strike(p.id, now))) continue
             section = d.participants.get(p.id).section
             if (section !== 'strike') continue // stale: leave for next run
-          }
+          } else if (d.participants.get(p.id).section === 'done') continue
           ops.nudge(p.id, [COPY.wrappingUp], now, section === 'awaiting_consent')
           log.event('participant_nudged', { pid: tag })
         }

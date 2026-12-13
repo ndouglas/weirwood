@@ -93,7 +93,7 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
 
   /** Sent once to everyone still in the study when it closes (after the strike prompt, or with the consent link). */
   wrappingUp:
-    "A heads-up: the study has stopped taking interviews, so we're wrapping up for good. Nothing you've said can be used until you choose what may be, and if you haven't chosen in about three days, everything you told me is deleted automatically. You can also choose \"Discard everything\" on the choice page any time before then.",
+    "A heads-up: the study has stopped taking interviews, so we're wrapping up for good. Nothing you've said can be used until you choose what may be, and if you haven't chosen in about three days, everything you told me is deleted automatically. The choice page, where you pick what may be used or \"Discard everything\", comes right after the cut-anything step, so if that's still ahead of you, it's coming; if you've already got the link, it works until then.",
 
   /** Farewell for everyone still undecided when the study's closing period runs out. */
   unconsentedDiscarded:

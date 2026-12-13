@@ -55,7 +55,8 @@ export type LifecycleOps = {
   started(pid: string): boolean
   /** Unprocessed inbound waits for the tick; lifecycle leaves that participant to it. */
   hasPendingInbound(pid: string): boolean
-  discard(pid: string, farewell: string): Promise<void>
+  /** With `unlessDone`, the done check and the delete happen with no await between (a web consent POST can't slip in). */
+  discard(pid: string, farewell: string, unlessDone?: boolean): Promise<void>
   /** Move a pre-strike participant into strike via the engine (no model call). False if it threw. */
   strike(pid: string, now: number): Promise<boolean>
   nudged(pid: string): boolean
@@ -166,7 +167,7 @@ export class Loop {
     const ops: LifecycleOps = {
       started: (pid) => this.slots.started(pid),
       hasPendingInbound: (pid) => this.inbound.pending(pid),
-      discard: (pid, farewell) => this.discardNow(pid, farewell),
+      discard: (pid, farewell, unlessDone) => this.discardNow(pid, farewell, unlessDone),
       strike: (pid, now) => this.run(pid, now, () => this.d.engine.forceStrike(pid, null, now), []),
       nudged: (pid) => this.meta(nudgedKey(pid)) !== null,
       nudge: (pid, texts, now, withConsentLink) =>
@@ -190,10 +191,11 @@ export class Loop {
    * (R17 as amended). The farewell is sent directly (the outbox went with the data), and the convo is
    * left last, because a bot that has left a convo can no longer send to it.
    */
-  private async discardNow(pid: string, farewell?: string): Promise<void> {
+  private async discardNow(pid: string, farewell?: string, unlessDone = false): Promise<void> {
     let convoId: string
     try {
       convoId = this.d.participants.convoId(pid)
+      if (unlessDone && this.d.participants.get(pid).section === 'done') return // chose meanwhile: keep it
     } catch {
       return // already gone
     }

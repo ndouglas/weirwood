@@ -57,7 +57,9 @@ let stdout: ReturnType<typeof vi.spyOn>
 beforeEach(() => {
   stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
 })
-afterEach(() => stdout.mockRestore())
+afterEach(() => {
+  vi.restoreAllMocks()
+})
 
 describe('lifecycle', () => {
   it('does nothing before GRACE_ENDS', async () => {
@@ -155,5 +157,69 @@ describe('lifecycle', () => {
     expect(w.sentTo(a.convo)).not.toContain(COPY.stopDone)
     expect(w.model.requests.length).toBe(calls)
     expect((w.db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'loop:nudged:%'").get() as { n: number }).n).toBe(0)
+  })
+})
+
+describe('lifecycle: races and skips', () => {
+  it('a participant who chooses during an earlier farewell send survives the +3d discard, tier intact', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const a = await join(w, 1)
+    const b = await join(w, 2)
+    w.participants.setSection(a.pid, 'awaiting_consent')
+    w.participants.setSection(b.pid, 'awaiting_consent')
+    const send = w.chat.send.bind(w.chat)
+    let survivor: typeof a | undefined
+    w.chat.send = async (convo: string, text: string) => {
+      if (text === COPY.unconsentedDiscarded && !survivor) {
+        // the web consent POST lands for the other participant while this farewell is in flight
+        survivor = convo === a.convo ? b : a
+        w.participants.setTier(survivor.pid, 'quotes', false)
+        w.participants.setSection(survivor.pid, 'done')
+      }
+      return send(convo, text)
+    }
+    await w.life(GRACE + 3 * DAY + 1000)
+    const gone = survivor === a ? b : a
+    expect(() => w.participants.get(gone.pid)).toThrow()
+    const kept = w.participants.get(survivor!.pid)
+    expect([kept.section, kept.tier]).toEqual(['done', 'quotes'])
+    expect(w.sentTo(survivor!.convo)).not.toContain(COPY.unconsentedDiscarded)
+  })
+
+  it('a queued, started participant is struck by the tick and nudged exactly once', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const a = await join(w, 1)
+    w.participants.setQueued(a.pid, true)
+    const sent0 = w.sentTo(a.convo).length
+    await w.life(GRACE + MIN) // skipped: queued
+    expect(w.sentTo(a.convo)).toHaveLength(sent0)
+    await w.loop.tick(GRACE + MIN) // admit un-queues and strikes
+    await w.life(GRACE + 2 * MIN)
+    await w.life(GRACE + 3 * MIN)
+    await w.loop.tick(GRACE + 3 * MIN)
+    expect(w.participants.get(a.pid).section).toBe('strike')
+    expect(w.sentTo(a.convo).slice(sent0)).toEqual([COPY.strikePrompt, COPY.wrappingUp])
+  })
+
+  it('a pre-strike participant with pending inbound is left to the tick, then nudged exactly once', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const a = await join(w, 1)
+    const before = w.sentTo(a.convo).length
+    vi.spyOn(Engine.prototype, 'forceStrike').mockRejectedValueOnce(new Error('boom')) // the turn fails: inbound stays pending
+    w.chat.queueEvents([{ kind: 'message', convoId: a.convo, senderDid: 'did:plc:p1', messageId: 'late-1', text: 'one more thing', sentAt: new Date(GRACE) }])
+    await w.loop.tick(GRACE + MIN)
+    await w.life(GRACE + 2 * MIN)
+    expect(w.sentTo(a.convo)).toHaveLength(before) // lifecycle skipped: no strike prompt, no nudge
+    await w.loop.tick(GRACE + 2 * 60 * MIN) // the lease has expired; the tick answers with the strike prompt
+    await w.life(GRACE + 2 * 60 * MIN + MIN)
+    await w.life(GRACE + 2 * 60 * MIN + 2 * MIN)
+    await w.loop.tick(GRACE + 2 * 60 * MIN + 2 * MIN)
+    const out = w.sentTo(a.convo).slice(before)
+    expect(out.filter((t) => t === COPY.wrappingUp)).toHaveLength(1)
+    expect(out.filter((t) => t === COPY.strikePrompt)).toHaveLength(1)
+    expect(w.participants.get(a.pid).section).toBe('strike')
   })
 })

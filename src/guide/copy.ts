@@ -121,4 +121,7 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
   /** Sent in place of a reply when the model declines to answer (stop_reason "refusal"). */
   modelRefusal:
     "Sorry, I couldn't put together a reply to that one. Could you say it a different way, or we can move on to something else?",
+
+  /** Sent when the model's output was cut off or came back as unusable JSON. */
+  modelGlitch: "Sorry, something got garbled on my end. Could you say that again?",
 } as const

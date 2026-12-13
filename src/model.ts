@@ -12,10 +12,10 @@ export type Sidecar = {
 }
 
 /**
- * `history` is the source of truth and already includes this turn's system notes (R3).
- * `systemNotes` are the notes added this turn; any not already at the tail of history are appended.
+ * `history` is the single source of truth and already includes this turn's system notes (R3),
+ * appended immediately after a participant turn (R15).
  */
-export type TurnRequest = { history: Turn[]; systemNotes: string[]; section: Section }
+export type TurnRequest = { history: Turn[]; section: Section }
 export type TurnResult = { reply: string; sidecar: Sidecar; usage: Usage }
 
 export interface InterviewModel {
@@ -26,9 +26,10 @@ export const MODEL_ID = 'claude-opus-5-5'
 const SYSTEM_TEXT = INTERVIEWER_PROMPT + STIMULUS
 const CACHE = { type: 'ephemeral', ttl: '1h' } as const
 /** The API needs a user message first; used when history has none to start from (the first turn after intake). */
-const OPENING_USER = '(The participant has finished intake and is ready. Begin.)'
+const OPENING_USER = '[Note from the study software] The participant has finished intake and is ready. Begin.'
 
-const rating = { type: 'integer', minimum: 1, maximum: 7 }
+// No minimum/maximum: structured outputs reject numerical constraints; ranges are enforced in parseSidecar.
+const rating = { type: 'integer' }
 const probability = { anyOf: [{ type: 'number' }, { type: 'string', enum: ['declined'] }] }
 
 /** Structured-output schema. cardRatings is an array here because strict schemas can't have free-form keys. */
@@ -75,12 +76,7 @@ type Msg = { role: 'user' | 'assistant' | 'system'; content: string }
 
 /** Maps stored turns to API messages and the system-prompt tail. Exported for tests. */
 export function buildMessages(req: TurnRequest): { messages: Msg[]; systemTail: string[] } {
-  const turns = [...req.history]
-  const notes = req.systemNotes
-  const tail = turns.slice(turns.length - notes.length)
-  const present = notes.length > 0 && tail.length === notes.length && tail.every((t, i) => t.role === 'system' && t.text === notes[i])
-  if (!present) for (const n of notes) turns.push({ id: -1, role: 'system', text: n, section: req.section, at: 0 })
-
+  const turns = req.history
   const messages: Msg[] = []
   const systemTail: string[] = []
   for (const t of turns) {
@@ -90,6 +86,8 @@ export function buildMessages(req: TurnRequest): { messages: Msg[]; systemTail: 
       systemTail.push(t.text)
       continue
     }
+    // R13: the labels change the message prefix when entering and leaving strike, so the message cache
+    // misses twice per interview (the system prefix stays cached).
     const text = role === 'user' && req.section === 'strike' ? `[turn ${t.id}] ${t.text}` : t.text
     const last = messages[messages.length - 1]
     if (last && last.role === role) last.content += `\n\n${text}`
@@ -97,33 +95,44 @@ export function buildMessages(req: TurnRequest): { messages: Msg[]; systemTail: 
   }
   if (messages.length === 0 || messages[0]!.role !== 'user') messages.unshift({ role: 'user', content: OPENING_USER })
   if (messages[messages.length - 1]!.role === 'assistant') throw new Error('history must end on a participant or system turn')
+  // API rule: a system message follows a user message and is last or followed by an assistant message.
+  messages.forEach((m, i) => {
+    if (m.role !== 'system') return
+    if (messages[i - 1]?.role !== 'user' || (messages[i + 1] && messages[i + 1]!.role !== 'assistant'))
+      throw new Error('system turn must follow a participant turn and precede an interviewer turn or the end')
+  })
   return { messages, systemTail }
 }
 
 const empty = (): Sidecar => ({ sectionDone: false, captured: {} })
 
+const isProb = (v: unknown): v is number | 'declined' => v === 'declined' || (typeof v === 'number' && v >= 0 && v <= 1)
+const isLikert = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 7
+
 function parseSidecar(raw: unknown): { reply: string; sidecar: Sidecar } | null {
   if (typeof raw !== 'object' || raw === null) return null
   const o = raw as Record<string, unknown>
   if (typeof o.reply !== 'string') return null
-  const captured = { ...((typeof o.captured === 'object' && o.captured !== null ? o.captured : {}) as Record<string, unknown>) }
-  const cr = captured.cardRatings
-  if (Array.isArray(cr)) {
+  const c = (typeof o.captured === 'object' && o.captured !== null ? o.captured : {}) as Record<string, unknown>
+  const captured: Partial<CapturedFields> = {}
+  if (isProb(c.pDoom)) captured.pDoom = c.pDoom
+  if (isProb(c.pFoom)) captured.pFoom = c.pFoom
+  if (isProb(c.pZoo)) captured.pZoo = c.pZoo
+  if (c.wrongAbout === 'doom' || c.wrongAbout === 'foom' || c.wrongAbout === 'zoo' || c.wrongAbout === 'declined') captured.wrongAbout = c.wrongAbout
+  if (isLikert(c.stimulusWonderYikes)) captured.stimulusWonderYikes = c.stimulusWonderYikes
+  if (Array.isArray(c.cardRatings)) {
     const rec: Record<string, number> = {}
-    for (const e of cr as { cardId?: unknown; rating?: unknown }[]) {
-      if (e && typeof e.cardId === 'string' && typeof e.rating === 'number') rec[e.cardId] = e.rating
+    for (const e of c.cardRatings as { cardId?: unknown; rating?: unknown }[]) {
+      if (e && typeof e.cardId === 'string' && isLikert(e.rating)) rec[e.cardId] = e.rating
     }
-    captured.cardRatings = rec
+    if (Object.keys(rec).length) captured.cardRatings = rec
   }
   const spans = Array.isArray(o.strikeSpans)
     ? (o.strikeSpans as { turnId?: unknown; quote?: unknown }[]).filter(
         (s): s is { turnId: number; quote: string } => !!s && typeof s.turnId === 'number' && typeof s.quote === 'string',
       )
     : []
-  return {
-    reply: o.reply,
-    sidecar: { sectionDone: o.sectionDone === true, captured: captured as Partial<CapturedFields>, strikeSpans: spans },
-  }
+  return { reply: o.reply, sidecar: { sectionDone: o.sectionDone === true, captured, strikeSpans: spans } }
 }
 
 export class AnthropicModel implements InterviewModel {
@@ -152,6 +161,7 @@ export class AnthropicModel implements InterviewModel {
     })
     const msg = await stream.finalMessage()
     const u = msg.usage
+    // Note: if a fallback model served the turn, its tokens are still priced at Opus rates here.
     const usage: Usage = {
       input_tokens: u.input_tokens ?? 0,
       output_tokens: u.output_tokens ?? 0,
@@ -169,12 +179,15 @@ export class AnthropicModel implements InterviewModel {
     } as Usage
     if (msg.stop_reason === 'refusal') return { reply: COPY.modelRefusal, sidecar: empty(), usage }
     const text = msg.content.map((b) => (b.type === 'text' ? b.text : '')).join('')
+    if (msg.stop_reason === 'max_tokens') return { reply: COPY.modelGlitch, sidecar: empty(), usage }
     try {
       const parsed = parseSidecar(JSON.parse(text))
       if (parsed) return { ...parsed, usage }
     } catch {
       // fall through: raw text becomes the reply
     }
+    // Unparseable: never send JSON fragments to a participant.
+    if (text.trimStart().startsWith('{')) return { reply: COPY.modelGlitch, sidecar: empty(), usage }
     return { reply: text, sidecar: empty(), usage }
   }
 }

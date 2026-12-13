@@ -25,3 +25,14 @@ export type EventName =
   | 'model_call'
   | 'chat_error'
   | 'discarded'
+
+export type CapturedFields = {
+  pDoom?: number | 'declined'
+  pFoom?: number | 'declined'
+  pZoo?: number | 'declined'
+  wrongAbout?: 'doom' | 'foom' | 'zoo' | 'declined'
+  stimulusWonderYikes?: number
+  cardRatings?: Record<string, number>
+}
+
+export type IntakeAnswers = Record<string, string | string[] | number>

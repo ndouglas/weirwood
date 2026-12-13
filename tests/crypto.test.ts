@@ -5,14 +5,14 @@ import { testKeyring } from './helpers.js'
 describe('Keyring', () => {
   it('round-trips seal/open', () => {
     const k = testKeyring()
-    const { dek, wrapped } = k.newDataKey()
+    const { dek, wrapped } = k.newDataKey('p1')
     const sealed = k.seal(dek, 'hello wörld', 'turn:1')
-    expect(k.open(k.unwrap(wrapped), sealed, 'turn:1')).toBe('hello wörld')
+    expect(k.open(k.unwrap(wrapped, 'p1'), sealed, 'turn:1')).toBe('hello wörld')
   })
 
   it('open with wrong aad throws, without leaking plaintext', () => {
     const k = testKeyring()
-    const { dek } = k.newDataKey()
+    const { dek } = k.newDataKey('p1')
     const sealed = k.seal(dek, 'secret-canary', 'a')
     let msg = ''
     try {
@@ -25,13 +25,19 @@ describe('Keyring', () => {
   })
 
   it('unwrap under a different master throws', () => {
-    const { wrapped } = testKeyring(1).newDataKey()
-    expect(() => testKeyring(2).unwrap(wrapped)).toThrow()
+    const { wrapped } = testKeyring(1).newDataKey('p1')
+    expect(() => testKeyring(2).unwrap(wrapped, 'p1')).toThrow()
+  })
+
+  it('unwrap with a different aad throws', () => {
+    const k = testKeyring()
+    const { wrapped } = k.newDataKey('p1')
+    expect(() => k.unwrap(wrapped, 'p2')).toThrow()
   })
 
   it('open rejects truncated input', () => {
     const k = testKeyring()
-    const { dek } = k.newDataKey()
+    const { dek } = k.newDataKey('p1')
     expect(() => k.open(dek, Buffer.alloc(10), 'a')).toThrow()
   })
 
@@ -43,7 +49,7 @@ describe('Keyring', () => {
 
   it('sealed output omits the plaintext and is non-deterministic', () => {
     const k = testKeyring()
-    const { dek } = k.newDataKey()
+    const { dek } = k.newDataKey('p1')
     const sealed = k.seal(dek, 'plaintext-canary', 'a')
     expect(sealed.includes(Buffer.from('plaintext-canary'))).toBe(false)
     expect(k.seal(dek, 'plaintext-canary', 'a').equals(sealed)).toBe(false)

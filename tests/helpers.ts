@@ -20,3 +20,11 @@ import { Keyring } from '../src/crypto.js'
 export function testKeyring(fill = 7): Keyring {
   return new Keyring(Buffer.alloc(32, fill))
 }
+
+import type Database from 'better-sqlite3'
+import { openDb } from '../src/db/index.js'
+
+/** A fresh in-memory database with the full schema. */
+export function tempDb(): Database.Database {
+  return openDb(':memory:')
+}

@@ -30,8 +30,6 @@ function openRaw(key: Buffer, sealed: Buffer, aad: Buffer): Buffer {
   }
 }
 
-const WRAP_AAD = Buffer.from('weirwood-dek')
-
 export class Keyring {
   private readonly wrapKey: Buffer
   private readonly lookupKey: Buffer
@@ -42,13 +40,14 @@ export class Keyring {
     this.lookupKey = subkey(masterKey, 'weirwood-lookup')
   }
 
-  newDataKey(): { dek: Buffer; wrapped: Buffer } {
+  /** The wrapped DEK is bound to `aad` (the participant id), so it cannot be swapped between rows. */
+  newDataKey(aad: string): { dek: Buffer; wrapped: Buffer } {
     const dek = randomBytes(KEY_LEN)
-    return { dek, wrapped: sealRaw(this.wrapKey, dek, WRAP_AAD) }
+    return { dek, wrapped: sealRaw(this.wrapKey, dek, Buffer.from(aad, 'utf8')) }
   }
 
-  unwrap(wrapped: Buffer): Buffer {
-    return openRaw(this.wrapKey, wrapped, WRAP_AAD)
+  unwrap(wrapped: Buffer, aad: string): Buffer {
+    return openRaw(this.wrapKey, wrapped, Buffer.from(aad, 'utf8'))
   }
 
   seal(dek: Buffer, plaintext: string, aad: string): Buffer {

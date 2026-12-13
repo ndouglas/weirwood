@@ -42,26 +42,97 @@ export function cutPhrases(raw: string): string[] {
   return out
 }
 
-const pattern = (phrases: string[]): RegExp | null =>
-  phrases.length === 0
-    ? null
-    : new RegExp(
-        [...phrases]
-          .sort((a, b) => b.length - a.length)
-          .map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-          .join('|'),
-        'giu',
-      )
+/** Typographic variants folded to one form, so a cut typed with straight quotes hits curly ones. */
+const FOLD: Record<string, string> = {
+  '‘': "'", '’': "'", '‚': "'", '‛': "'", 'ʼ': "'", '′': "'", '`': "'", '´': "'",
+  '“': '"', '”': '"', '„': '"', '‟': '"', '″': '"', '«': '"', '»': '"',
+  '‐': '-', '‑': '-', '‒': '-', '–': '-', '—': '-', '―': '-', '−': '-',
+}
+const WORD = /[\p{L}\p{N}\p{M}_]/u
 
 /**
- * The participant's choices applied to their row. Cut phrases (any case) become [struck] in the
- * anonymized transcript; a quote, theme or paraphrase containing one is dropped (consciousness is
- * emptied), so a cut holds whatever else is exported. Quotes are approved by index into
- * quoteCandidates, and only below the tier's ceiling: a transcript only at transcript and idgaf.
+ * A normalized copy of `s` (folded punctuation, lower case, whitespace runs as one space) with, for
+ * each of its code units, the index in `s` it came from. `at[n.length]` is `s.length`.
+ */
+function normalize(s: string): { n: string; at: number[] } {
+  let n = ''
+  const at: number[] = []
+  let i = 0
+  let prevSpace = false
+  for (const ch of s) {
+    if (/\s/u.test(ch)) {
+      if (!prevSpace) {
+        n += ' '
+        at.push(i)
+      }
+      prevSpace = true
+    } else {
+      const f = (FOLD[ch] ?? ch).toLowerCase()
+      for (let k = 0; k < f.length; k++) at.push(i)
+      n += f
+      prevSpace = false
+    }
+    i += ch.length
+  }
+  at.push(s.length)
+  return { n, at }
+}
+
+const normPhrase = (p: string): string => normalize(p.trim()).n
+
+/** Original-index ranges in `s` where any phrase occurs as whole words (Unicode boundaries), after normalizing both. */
+function findAll(s: string, phrases: string[]): [number, number][] {
+  const { n, at } = normalize(s)
+  const out: [number, number][] = []
+  for (const p of phrases.map(normPhrase)) {
+    if (!p) continue
+    for (let j = n.indexOf(p); j !== -1; j = n.indexOf(p, j + 1)) {
+      const before = j === 0 ? '' : n[j - 1]!
+      const after = n[j + p.length] ?? ''
+      // A boundary is needed only where the phrase itself starts or ends with a word character.
+      if (WORD.test(p[0]!) && WORD.test(before)) continue
+      if (WORD.test(p[p.length - 1]!) && WORD.test(after)) continue
+      out.push([at[j]!, at[j + p.length]!])
+    }
+  }
+  return out
+}
+
+/** `s` with every match replaced by [struck] (overlaps merged). */
+function strikeAll(s: string, phrases: string[]): string {
+  const ranges = findAll(s, phrases).sort((a, b) => a[0] - b[0])
+  const merged: [number, number][] = []
+  for (const r of ranges) {
+    const last = merged[merged.length - 1]
+    if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1])
+    else merged.push([...r])
+  }
+  let out = ''
+  let pos = 0
+  for (const [a, b] of merged) {
+    out += s.slice(pos, a) + STRUCK
+    pos = b
+  }
+  return out + s.slice(pos)
+}
+
+const hits = (s: string, phrases: string[]): boolean => findAll(s, phrases).length > 0
+
+/** Cut phrases that match nothing the participant was shown: the page asks again rather than silently ignore them. */
+export function unmatchedCuts(items: ApprovalItems, phrases: string[]): string[] {
+  const shown = [...items.quotes, ...(items.transcript !== null ? [items.transcript] : [])]
+  return phrases.filter((p) => !shown.some((s) => hits(s, [p])))
+}
+
+/**
+ * The participant's choices applied to their row. Cut phrases become [struck] in the anonymized
+ * transcript, matched as whole words after folding case, curly/straight quotes, dashes and whitespace;
+ * a quote, theme or paraphrase containing one is dropped (consciousness is emptied), so a cut holds
+ * whatever else is exported. Quotes are approved by index into quoteCandidates; a transcript only at
+ * transcript and idgaf.
  */
 export function applyApproval(d: Derived, tier: Tier, choice: { quotes: number[]; transcript: boolean; cut: string[] }): Derived {
-  const re = pattern(choice.cut)
-  const hit = (s: string) => (re ? new RegExp(re.source, 'iu').test(s) : false)
+  const hit = (s: string) => hits(s, choice.cut)
   const quotes = QUOTE_TIERS.includes(tier)
     ? [...new Set(choice.quotes)].filter((i) => Number.isInteger(i) && i >= 0 && i < d.quoteCandidates.length && !hit(d.quoteCandidates[i]!.quote)).sort((a, b) => a - b)
     : []
@@ -73,7 +144,7 @@ export function applyApproval(d: Derived, tier: Tier, choice: { quotes: number[]
     approved: { quotes, transcript: false },
   }
   if (d.anonymizedTranscript !== undefined) {
-    out.anonymizedTranscript = re ? d.anonymizedTranscript.replace(re, STRUCK) : d.anonymizedTranscript
+    out.anonymizedTranscript = strikeAll(d.anonymizedTranscript, choice.cut)
     out.approved!.transcript = choice.transcript && TRANSCRIPT_TIERS.includes(tier)
   }
   return out
@@ -107,11 +178,15 @@ export function startApprovalRound(deps: ApprovalDeps): { sent: number } {
   let sent = 0
   let failed = 0
   for (const p of deps.participants.listByState({ sections: ['done'] })) {
-    if (!p.tier || !QUOTE_TIERS.includes(p.tier) || has.get(approvalSentKey(p.id))) continue
+    if (!p.tier || !QUOTE_TIERS.includes(p.tier)) continue
     try {
-      if (!approvalItems(p.tier, deps.derived.get(p.id))) continue
-      deps.loop.notifyItems(p.id, [{ text: COPY.approvalRequest }, { link: 'approve' }], now, () => mark.run(approvalSentKey(p.id)))
-      sent++
+      // Marker check, eligibility, messages and marker in one transaction.
+      const queued = deps.db.transaction(() => {
+        if (has.get(approvalSentKey(p.id)) || !approvalItems(p.tier, deps.derived.get(p.id))) return false
+        deps.loop.notifyItems(p.id, [{ text: COPY.approvalRequest }, { link: 'approve' }], now, () => mark.run(approvalSentKey(p.id)))
+        return true
+      })()
+      if (queued) sent++
     } catch (err) {
       failed++
       log.error('approval_round', err, { pid: pidTag(p.id) })

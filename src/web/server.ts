@@ -6,7 +6,7 @@
 import type Database from 'better-sqlite3'
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
-import { applyApproval, approvalItems, approvalSentKey, cutPhrases, markReexportIfExported, type ApprovalItems } from '../analysis/approval.js'
+import { applyApproval, approvalItems, approvalSentKey, cutPhrases, markReexportIfExported, unmatchedCuts, type ApprovalItems } from '../analysis/approval.js'
 import { analysisAttemptsKey } from '../analysis/sealed.js'
 import { COPY } from '../guide/copy.js'
 import { AGENT_ANSWER, choicesFor, HUMAN_ANSWER, INTAKE_AGENT, INTAKE_HUMAN, PREFER_NOT, SECTION_ORDER, type IntakeQuestion } from '../guide/guide.js'
@@ -37,6 +37,10 @@ export type WebDeps = {
 }
 
 type Body = Record<string, string | string[]>
+
+/** Tier changes (after the first choice) that reset the analysis attempt counter. `loop:*:<pid>`, so discard removes it. */
+export const MAX_TIER_CHANGE_RESETS = 3
+export const tierChangesKey = (pid: string): string => `loop:tier_changes:${pid}`
 
 /** Fire and forget: never awaited in a handler, failures logged without content. */
 function fire(fn: () => Promise<void>): void {
@@ -123,7 +127,7 @@ export function validateIntake(qs: IntakeQuestion[], body: Body): Checked {
 }
 
 const INTERVIEWING = new Set<Section>(SECTION_ORDER)
-const html = (c: Context, body: string, status: 200 | 400 | 404 | 409 | 410 = 200) => c.html(body, status)
+const html = (c: Context, body: string, status: 200 | 400 | 404 | 409 | 410 | 422 = 200) => c.html(body, status)
 
 /** /metrics and /healthz only, for a separate port the ingress never routes (tier counts and activity are timing-sensitive). */
 export function buildMetricsApp(metrics: Metrics, clock: () => number = Date.now): Hono {
@@ -244,9 +248,17 @@ export function buildApp(deps: WebDeps): Hono {
       markReexportIfExported(deps.db)
       if (before.tier !== t) {
         deps.derived.clear(pid)
-        // A fresh derivation gets fresh attempts (Task 13 caps them per participant).
-        deps.db.prepare('DELETE FROM meta WHERE key IN (?, ?)').run(approvalSentKey(pid), analysisAttemptsKey(pid))
+        deps.db.prepare('DELETE FROM meta WHERE key = ?').run(approvalSentKey(pid))
         deps.tokens.revoke(pid, 'approve')
+        if (before.tier !== null) {
+          // A fresh derivation gets fresh attempts (Task 13 caps them), but only for the first
+          // MAX_TIER_CHANGE_RESETS changes: endless flipping can't buy endless model calls. After
+          // that the attempts counter stands, and a participant past it stays uncoded (numbers only).
+          const n = deps.db
+            .prepare("INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1 RETURNING value")
+            .get(tierChangesKey(pid)) as { value: string | number }
+          if (Number(n.value) <= MAX_TIER_CHANGE_RESETS) deps.db.prepare('DELETE FROM meta WHERE key = ?').run(analysisAttemptsKey(pid))
+        }
       }
       deps.participants.setSection(pid, 'done')
       // Inside the transaction: if the goodbye can't be queued, the choice isn't recorded and the link still works.
@@ -304,7 +316,11 @@ export function buildApp(deps: WebDeps): Hono {
     if (qs.some((q) => !/^\d{1,2}$/.test(q) || Number(q) >= r.items.quotes.length) || new Set(qs).size !== qs.length) return html(c, invalidPage(), 400)
     if (body.transcript !== undefined && (body.transcript !== '1' || r.items.transcript === null)) return html(c, invalidPage(), 400)
     if (body.cut !== undefined && (typeof body.cut !== 'string' || body.cut.length > MAX_CUT)) return html(c, invalidPage(), 400)
-    const choice = { quotes: qs.map(Number), transcript: body.transcript === '1', cut: cutPhrases(typeof body.cut === 'string' ? body.cut : '') }
+    const cutRaw = typeof body.cut === 'string' ? body.cut : ''
+    const choice = { quotes: qs.map(Number), transcript: body.transcript === '1', cut: cutPhrases(cutRaw) }
+    // A cut that matches nothing they were shown would silently do nothing: ask again, keep the token, store nothing.
+    const unmatched = unmatchedCuts(r.items, choice.cut)
+    if (unmatched.length > 0) return html(c, approvePage(r.items, { unmatched, cut: cutRaw, quotes: choice.quotes, transcript: choice.transcript }), 422)
 
     // Redeem and write in one transaction, re-checking everything against the row as it is now.
     const stored = deps.db.transaction(() => {

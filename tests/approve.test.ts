@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { applyApproval, approvalSentKey, cutPhrases, startApprovalRound } from '../src/analysis/approval.js'
+import { applyApproval, approvalSentKey, cutPhrases, startApprovalRound, unmatchedCuts } from '../src/analysis/approval.js'
 import { Budget } from '../src/budget.js'
 import { FakeChat } from '../src/chat.js'
 import { Engine } from '../src/engine.js'
@@ -11,7 +11,7 @@ import { DerivedStore, type Derived } from '../src/store/derived.js'
 import { Outbox } from '../src/store/outbox.js'
 import { Participants } from '../src/store/participants.js'
 import { Transcript } from '../src/store/transcript.js'
-import { Tokens } from '../src/tokens.js'
+import { makeLinkFor, Tokens } from '../src/tokens.js'
 import type { Tier } from '../src/types.js'
 import { buildApp } from '../src/web/server.js'
 import { tempDb, testKeyring } from './helpers.js'
@@ -107,6 +107,19 @@ describe('cutPhrases and applyApproval', () => {
     expect(d.themes).toEqual(['work and <b>meaning</b>'])
   })
 
+  it('matches across curly/straight apostrophes, dashes, case and whitespace runs', () => {
+    const d = applyApproval(coded({ anonymizedTranscript: 'P: I don\u2019t  trust the \u201Cbig\u201D lab \u2014 really' }), 'transcript', {
+      quotes: [], transcript: true, cut: ["DON'T trust", '"big" lab - really'],
+    })
+    expect(d.anonymizedTranscript).toBe('P: I [struck] the [struck]')
+  })
+
+  it('matches whole words only: Ann does not hit Anna', () => {
+    const d = applyApproval(coded({ anonymizedTranscript: 'P: Anna met Ann and Ann\u2019s dog' }), 'transcript', { quotes: [], transcript: true, cut: ['Ann'] })
+    expect(d.anonymizedTranscript).toBe('P: Anna met [struck] and [struck]\u2019s dog')
+    expect(unmatchedCuts({ quotes: [], transcript: 'P: Anna only' }, ['Ann'])).toEqual(['Ann'])
+  })
+
   it('never approves a transcript below the transcript tier, or quote indexes out of range', () => {
     const d = applyApproval(coded(), 'quotes', { quotes: [2, 9], transcript: true, cut: [] })
     expect(d.approved).toEqual({ quotes: [2], transcript: false })
@@ -154,6 +167,44 @@ describe('/approve/:t', () => {
     expect(again.status).toBe(410)
     expect(s.derived.get(pid)!.approved).toEqual({ quotes: [2], transcript: true })
     expect(logged()).not.toMatch(/Acme|vibes|did:/)
+  })
+
+  it('a cut that matches nothing shown re-renders the page (422), keeps the token and stores nothing', async () => {
+    const s = setup()
+    const pid = s.add('transcript')
+    s.setMeta(approvalSentKey(pid), '1')
+    const t = s.tokens.issue(pid, 'approve', NOW)
+    const r = await s.post(`/approve/${t}`, { q: '2', transcript: '1', cut: 'Acme Corp\n<Zanzibar>' })
+    expect(r.status).toBe(422)
+    const html = await r.text()
+    expect(html).toContain('<li>&lt;Zanzibar&gt;</li>')
+    expect(html).not.toContain('<li>Acme Corp</li>')
+    expect(html).toContain('>Acme Corp\n&lt;Zanzibar&gt;</textarea>') // refilled with what they sent
+    expect(html).toMatch(/value="2" checked/)
+    expect(html).toMatch(/name="transcript" value="1" checked/)
+    expect(s.derived.get(pid)).toEqual(coded())
+    expect(s.tokens.peek(t, 'approve', NOW)).toBe(pid)
+    expect(s.meta(approvalSentKey(pid))).toBe('1')
+    // Fixing the cut goes through.
+    expect((await s.post(`/approve/${t}`, { q: '2', cut: 'Acme Corp' })).status).toBe(200)
+  })
+
+  it('a quotes-tier cut is checked against the quotes only (the transcript was not shown)', async () => {
+    const s = setup()
+    const pid = s.add('quotes')
+    const t = s.tokens.issue(pid, 'approve', NOW)
+    expect((await s.post(`/approve/${t}`, { cut: 'I love it' })).status).toBe(422) // only in the transcript
+    expect((await s.post(`/approve/${t}`, { cut: 'the vibes' })).status).toBe(200)
+  })
+
+  it('a fresh approve link revokes the older one', () => {
+    const s = setup()
+    const pid = s.add('quotes')
+    const linkFor = makeLinkFor(s.tokens, 'https://w.test', () => NOW)
+    const first = linkFor(pid, 'approve').split('/').pop()!
+    const second = linkFor(pid, 'approve').split('/').pop()!
+    expect(s.tokens.peek(first, 'approve', NOW)).toBeNull()
+    expect(s.tokens.peek(second, 'approve', NOW)).toBe(pid)
   })
 
   it('nothing ticked records an empty approval', async () => {
@@ -251,6 +302,23 @@ describe('(Review Focus 4) change after export and after publication', () => {
     expect(s.meta(approvalSentKey(pid))).toBeNull()
     expect(s.meta(`loop:analysis_attempts:${pid}`)).toBeNull()
     expect(s.tokens.peek(approveTok, 'approve', NOW)).toBeNull()
+  })
+
+  it('only the first 3 tier changes reset the analysis attempt counter', async () => {
+    const s = setup()
+    const pid = s.add('quotes')
+    const tiers: Tier[] = ['paraphrase', 'quotes', 'paraphrase', 'quotes']
+    const reset: boolean[] = []
+    for (const tier of tiers) {
+      s.setMeta(`loop:analysis_attempts:${pid}`, '3')
+      await s.post(`/consent/${s.tokens.issue(pid, 'consent', NOW)}`, { tier })
+      reset.push(s.meta(`loop:analysis_attempts:${pid}`) === null)
+    }
+    expect(reset).toEqual([true, true, true, false])
+    expect(s.meta(`loop:tier_changes:${pid}`)).toBe('4')
+    expect(s.derived.has(pid)).toBe(false) // the row is still cleared every time
+    s.participants.discard(pid)
+    expect(s.meta(`loop:tier_changes:${pid}`)).toBeNull()
   })
 
   it('re-confirming the same tier keeps the derived row, but still flags a re-export', async () => {

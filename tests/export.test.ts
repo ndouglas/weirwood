@@ -3,13 +3,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EMPTY_DERIVED } from '../src/analysis/sealed.js'
-import { runExport, type Bundle } from '../src/analysis/export.js'
+import { runExport, suppressColumn, type Bundle } from '../src/analysis/export.js'
 import { AGENT_ANSWER, HUMAN_ANSWER, INTAKE_HUMAN, PREFER_NOT } from '../src/guide/guide.js'
 import { HttpError, type FetchJson } from '../src/http.js'
 import { DerivedStore, type Derived } from '../src/store/derived.js'
 import { Participants } from '../src/store/participants.js'
 import type { CapturedFields, IntakeAnswers, Tier } from '../src/types.js'
-import { tempDb, testKeyring } from './helpers.js'
+import { markReexportIfExported } from '../src/analysis/approval.js'
+import { openDb } from '../src/db/index.js'
+import { tempDb, tempDbFile, testKeyring } from './helpers.js'
 
 const NOW = Date.UTC(2027, 1, 20, 13, 45, 12)
 const CANARY = 'CANARY-otter-9902'
@@ -40,8 +42,8 @@ const humanIntake = (over: IntakeAnswers = {}): IntakeAnswers => {
   return { ...a, ...over }
 }
 
-function setup() {
-  const db = tempDb()
+function setup(dbIn?: ReturnType<typeof tempDb>) {
+  const db = dbIn ?? tempDb()
   const keys = testKeyring()
   const participants = new Participants(db, keys)
   const derived = new DerivedStore(db, participants, keys)
@@ -97,7 +99,7 @@ describe('runExport: consent filtering', () => {
     s.add({ tier: 'paraphrase', d: coded({ approved: { quotes: [0, 1], transcript: true } }) })
     const { bundle, raw } = await s.exp()
     const [e] = bundle.participants
-    expect(Object.keys(e!).sort()).toEqual(['consciousness', 'fields', 'isAgent', 'paraphrases', 'rid', 'themes', 'tier', 'wonderYikes'])
+    expect(Object.keys(e!).sort()).toEqual(['consciousness', 'fields', 'isAgent', 'paraphrases', 'rid', 'themes', 'wonderYikes'])
     expect(bundle.quotes).toEqual([])
     expect(bundle.transcripts).toEqual([])
     expect(raw).not.toContain('candidate quote')
@@ -137,7 +139,7 @@ describe('runExport: consent filtering', () => {
     const [e] = (await s.exp()).bundle.participants
     expect(e!.fields).toEqual({ pDoom: 0.5, stimulusWonderYikes: 6 })
     expect(e!.isAgent).toBe(false)
-    expect(Object.keys(e!).sort()).toEqual(['fields', 'isAgent', 'rid', 'tier'])
+    expect(Object.keys(e!).sort()).toEqual(['fields', 'isAgent', 'rid'])
   })
 
   it('a paraphrase+ participant without a coded row is exported with numbers only and counted', async () => {
@@ -246,40 +248,111 @@ describe('runExport: identity and re-identification', () => {
   it('crosstabs include intake × wonderYikes, from coded rows only', async () => {
     const s = setup()
     for (let i = 0; i < 5; i++) s.add({ tier: 'paraphrase', d: coded({ wonderYikes: 'yikes' }) })
+    for (let i = 0; i < 5; i++) s.add({ tier: 'paraphrase', intake: humanIntake({ age: '30–39' }), d: coded({ wonderYikes: 'yikes' }) })
     for (let i = 0; i < 6; i++) s.add({ tier: 'numbers', d: { ...coded({ wonderYikes: 'unclear' }), coded: false } }) // uncoded rows never count
     for (let i = 0; i < 6; i++) s.add({ tier: 'quotes', d: null })
     const { bundle } = await s.exp()
     const wy = bundle.crosstabs.human.age!.wonderYikes!
     expect(wy['18–29']!.yikes).toBe(5)
+    expect(wy['30–39']!.yikes).toBe(5)
     expect(wy['18–29']!.unclear).toBe('<5')
     expect(Object.keys(wy['18–29']!).sort()).toEqual(['mixed', 'neither', 'unclear', 'wonder', 'yikes'])
-    expect(bundle.crosstabs.human.age!.pDoom!['18–29']!['10–49%']).toBe(17)
   })
 
-  it('a crosstab cell with 3 people renders "<5"; 5 people render the count; empty cells too are "<5"', async () => {
+  it('suppresses small cells, homogeneous cells and lone suppressed cells (R22a)', async () => {
     const s = setup()
     for (let i = 0; i < 3; i++) s.add({ tier: 'numbers', fields: { wrongAbout: 'doom', pDoom: 0.95 } })
+    for (let i = 0; i < 6; i++) s.add({ tier: 'numbers', fields: { wrongAbout: 'foom', pDoom: 0.95 } })
     for (let i = 0; i < 5; i++) s.add({ tier: 'numbers', intake: humanIntake({ age: '30–39' }), fields: { wrongAbout: 'zoo', pDoom: 0.95 } })
+    for (let i = 0; i < 5; i++) s.add({ tier: 'numbers', intake: humanIntake({ age: '40–49' }), fields: { wrongAbout: 'zoo', pDoom: 0.95 } })
     const { bundle } = await s.exp()
     const age = bundle.crosstabs.human.age!
-    expect(age.wrongAbout!['18–29']!.doom).toBe('<5')
+    expect(age.wrongAbout!['18–29']!.doom).toBe('<5') // 3 people
+    expect(age.wrongAbout!['18–29']!.foom).toBe('<5') // 6 people, but all 6 foom are 18–29: homogeneous
     expect(age.wrongAbout!['30–39']!.zoo).toBe(5)
-    expect(age.wrongAbout!['40–49']!.foom).toBe('<5')
+    expect(age.wrongAbout!['40–49']!.zoo).toBe(5)
+    expect(age.wrongAbout!['40–49']!.foom).toBe('<5') // empty
+    expect(age.pDoom!['18–29']!['90–100%']).toBe(9)
     expect(age.pDoom!['30–39']!['90–100%']).toBe(5)
-    expect(bundle.crosstabs.human.region!.pDoom![INTAKE_HUMAN.find((q) => q.id === 'region')!.options![0]!]!['90–100%']).toBe(8)
-    // Every cell is a count of at least 5, or "<5".
-    const cells = JSON.stringify(bundle.crosstabs).match(/:(\d+|"<5")[,}]/g)!
-    for (const c of cells) expect(c).toMatch(/"<5"|:([5-9]|\d{2,})[,}]/)
+    // Everyone gave region option 0: shown, that cell would say "all 90–100% people are in region 0".
+    expect(bundle.crosstabs.human.region!.pDoom![INTAKE_HUMAN.find((q) => q.id === 'region')!.options![0]!]!['90–100%']).toBe('<5')
+  })
+
+  it('suppressColumn: n<5 or T−n<5 hidden, and never exactly one hidden cell', () => {
+    expect(suppressColumn({ a: 10, b: 10, c: 2 }, 22)).toEqual({ a: '<5', b: 10, c: '<5' })
+    expect(suppressColumn({ a: 6, b: 6 }, 12)).toEqual({ a: 6, b: 6 })
+    expect(suppressColumn({ a: 10, b: 3 }, 13)).toEqual({ a: '<5', b: '<5' })
+    expect(suppressColumn({ a: 7, b: 0, c: 0 }, 7)).toEqual({ a: '<5', b: '<5', c: '<5' })
+  })
+
+  it('no crosstab cell is recoverable or homogeneous given column totals rebuilt from participants[]', async () => {
+    const s = setup()
+    let seed = 42
+    const rnd = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n)
+    const qs = INTAKE_HUMAN.filter((q) => q.kind === 'choice' && q.id !== 'is_agent')
+    for (let i = 0; i < 60; i++) {
+      const over: IntakeAnswers = {}
+      for (const q of qs) over[q.id] = q.options![rnd(Math.min(3, q.options!.length))]!
+      s.add({
+        tier: 'paraphrase',
+        intake: humanIntake(over),
+        fields: { pDoom: [0.005, 0.05, 0.3, 0.7, 0.95][rnd(5)]!, wrongAbout: (['doom', 'foom', 'zoo'] as const)[rnd(3)]!, stimulusWonderYikes: 1 + rnd(3) },
+        d: coded({ wonderYikes: (['wonder', 'yikes', 'mixed'] as const)[rnd(3)]! }),
+      })
+    }
+    for (let i = 0; i < 7; i++) s.add({ tier: 'numbers', agent: true, fields: { wrongAbout: 'zoo' } })
+    const { bundle } = await s.exp()
+    // The attacker's view: totals per column value, from the published rows only.
+    const pBand = (v: number | 'declined') => (v === 'declined' ? 'declined' : v < 0.01 ? '<1%' : v < 0.1 ? '1–9%' : v < 0.5 ? '10–49%' : v < 0.9 ? '50–89%' : '90–100%')
+    const colOf = (col: string, r: Bundle['participants'][number]): string | undefined => {
+      if (col === 'wonderYikes') return r.wonderYikes
+      if (col === 'pDoom' || col === 'pFoom' || col === 'pZoo') return r.fields[col] === undefined ? undefined : pBand(r.fields[col]!)
+      if (col === 'wrongAbout') return r.fields.wrongAbout
+      if (col === 'stimulusWonderYikes') return r.fields.stimulusWonderYikes === undefined ? undefined : String(r.fields.stimulusWonderYikes)
+      const id = col.slice('card:'.length)
+      return r.fields.cardRatings?.[id] === undefined ? undefined : String(r.fields.cardRatings[id])
+    }
+    let shownCells = 0
+    for (const group of ['human', 'agent'] as const) {
+      const rows = bundle.participants.filter((r) => r.isAgent === (group === 'agent'))
+      for (const [, byCol] of Object.entries(bundle.crosstabs[group])) {
+        for (const [col, table] of Object.entries(byCol)) {
+          const bands = Object.keys(Object.values(table)[0]!)
+          for (const b of bands) {
+            const T = rows.filter((r) => colOf(col, r) === b).length
+            const cells = Object.values(table).map((row) => row[b]!)
+            const hidden = cells.filter((c) => c === '<5').length
+            expect(hidden).not.toBe(1)
+            for (const c of cells) {
+              if (c === '<5') continue
+              shownCells++
+              expect(c).toBeGreaterThanOrEqual(5)
+              expect(T - c).toBeGreaterThanOrEqual(5)
+            }
+          }
+        }
+      }
+    }
+    expect(shownCells).toBeGreaterThan(20) // the guard isn't vacuous
   })
 
   it('agents are tabulated apart from humans', async () => {
     const s = setup()
-    for (let i = 0; i < 5; i++) s.add({ tier: 'numbers', agent: true, fields: { wrongAbout: 'foom' } })
+    const agentIntake = (wyb: number): IntakeAnswers => ({ is_agent: AGENT_ANSWER, wonder_yikes_baseline: wyb, simcluster_centrality: PREFER_NOT })
+    for (let i = 0; i < 5; i++) s.add({ tier: 'numbers', agent: true, intake: agentIntake(3), fields: { wrongAbout: 'foom' } })
+    for (let i = 0; i < 5; i++) s.add({ tier: 'numbers', agent: true, intake: agentIntake(5), fields: { wrongAbout: 'foom' } })
     const { bundle } = await s.exp()
     expect(bundle.crosstabs.agent.wonder_yikes_baseline!.wrongAbout!['3']!.foom).toBe(5)
     expect(bundle.crosstabs.human.wonder_yikes_baseline!.wrongAbout!['3']!.foom).toBe('<5')
     expect(bundle.crosstabs.agent).not.toHaveProperty('age')
-    expect(bundle.meta).toEqual({ exportedAt: '2027-02-20', n: 5, nAgents: 5 })
+    expect(bundle.meta).toEqual({ exportedAt: '2027-02-20', n: 10, nAgents: 10 })
+  })
+
+  it('p-values in rows are rounded to whole percent', async () => {
+    const s = setup()
+    s.add({ tier: 'numbers', fields: { pDoom: 0.137, pFoom: 'declined', pZoo: 0.00449 } })
+    const [e] = (await s.exp()).bundle.participants
+    expect(e!.fields).toEqual({ pDoom: 0.14, pFoom: 'declined', pZoo: 0 })
   })
 })
 
@@ -294,6 +367,40 @@ describe('runExport: the file and the flags', () => {
     expect(s.meta('exported_at')).toBe(String(NOW))
     expect(s.meta('reexport_needed')).toBeNull()
     expect(existsSync(s.out)).toBe(true)
+  })
+
+  it('a write from another connection during the credit lookups is in the bundle, and the flag ends cleared', async () => {
+    const f = tempDbFile()
+    const s = setup(f.db)
+    const credited = s.add({ tier: 'idgaf', credit: true, did: 'did:plc:credok' })
+    const changer = s.add({ tier: 'quotes', d: coded({ approved: { quotes: [0], transcript: false } }) })
+    s.db.prepare("INSERT INTO meta (key, value) VALUES ('exported_at', '1')").run()
+    // A second process (the Deployment) on the same file, writing while the export awaits the network.
+    const other = openDb(f.path)
+    const p2 = new Participants(other, testKeyring())
+    const fetchJson: FetchJson = async <T>(url: string) => {
+      other.transaction(() => {
+        p2.setTier(changer, 'numbers', false)
+        p2.setTier(credited, 'idgaf', false) // withdrew credit after the lookup started
+        markReexportIfExported(other)
+      })()
+      expect(s.meta('reexport_needed')).toBe('1')
+      return { did: decodeURIComponent(url.split('actor=')[1]!), handle: 'friend.example.com' } as T
+    }
+    const out = join(s.dir, 'b3.json')
+    const stats = await runExport({ db: s.db, participants: s.participants, derived: s.derived, now: () => NOW, fetchJson }, out)
+    const bundle = JSON.parse(readFileSync(out, 'utf8')) as Bundle
+    expect(bundle.quotes).toEqual([]) // the change to numbers made it in
+    expect(bundle.credits).toEqual([]) // the withdrawn credit is dropped, not counted as a failure
+    expect(stats.creditFailed).toBe(0)
+    expect(s.meta('reexport_needed')).toBeNull() // correct: the bundle already reflects the change
+    // A write after the export commits flags it again.
+    other.transaction(() => {
+      p2.setTier(changer, 'quotes', false)
+      markReexportIfExported(other)
+    })()
+    expect(s.meta('reexport_needed')).toBe('1')
+    other.close()
   })
 
   it('timestamps are dates only, and the log carries counts only', async () => {

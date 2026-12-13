@@ -150,24 +150,34 @@ export const discardedPage = (): string =>
 /** Longest "anything else to cut" field accepted. */
 export const MAX_CUT = 4000
 
-export function approvePage(items: { quotes: string[]; transcript: string | null }): string {
+/** `again`: the form came back because some cut phrases matched nothing; it is refilled with what they sent. */
+export function approvePage(
+  items: { quotes: string[]; transcript: string | null },
+  again?: { unmatched: string[]; cut: string; quotes: number[]; transcript: boolean },
+): string {
+  const tick = (on: boolean) => (on ? ' checked' : '')
   const quotes = items.quotes.length
     ? `<fieldset><legend>Quotes we'd like to use</legend><p class="note">Each would run anonymously, never next to anything about who you are.</p>${items.quotes
-        .map((q, i) => `<label><input type="checkbox" name="q" value="${i}"> &ldquo;${esc(q)}&rdquo;</label>`)
+        .map((q, i) => `<label><input type="checkbox" name="q" value="${i}"${tick(!!again?.quotes.includes(i))}> &ldquo;${esc(q)}&rdquo;</label>`)
         .join('')}</fieldset>`
+    : ''
+  const notice = again
+    ? `<p><strong>Nothing has been saved yet.</strong> These cuts don't match anything on this page, so they wouldn't remove anything. Copy the exact words from the quotes or transcript below (whole words), or delete the line:</p><ul>${again.unmatched
+        .map((u) => `<li>${esc(u)}</li>`)
+        .join('')}</ul>`
     : ''
   const transcript =
     items.transcript !== null
       ? `<fieldset><legend>Your anonymized transcript</legend><p class="note">P is you, I is the interviewer.</p><div class="tr">${esc(items.transcript)}</div>
-<label><input type="checkbox" name="transcript" value="1"> Publish this anonymized transcript (with the cuts below applied)</label></fieldset>`
+<label><input type="checkbox" name="transcript" value="1"${tick(!!again?.transcript)}> Publish this anonymized transcript (with the cuts below applied)</label></fieldset>`
       : ''
   return layout(
     'Approve',
     `<h1>Check before anything runs</h1>
 <p>Only what you tick is used. Leave a box unticked and that item is left out. You can do this once, so take your time.</p>
-<form method="post">${quotes}${transcript}
+${notice}<form method="post">${quotes}${transcript}
 <fieldset><legend>Anything else to cut?</legend><p class="note">One word or phrase per line, at least 3 characters. Each is replaced with [struck] in the transcript, and any quote containing it is dropped, ticked or not.</p>
-<textarea name="cut" rows="4" maxlength="${MAX_CUT}"></textarea></fieldset>
+<textarea name="cut" rows="4" maxlength="${MAX_CUT}">${esc(again?.cut ?? '')}</textarea></fieldset>
 <button type="submit">Confirm</button></form>`,
   )
 }

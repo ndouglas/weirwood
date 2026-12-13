@@ -136,6 +136,31 @@ function parseSidecar(raw: unknown): { reply: string; sidecar: Sidecar } | null 
   return { reply: o.reply, sidecar: { sectionDone: o.sectionDone === true, captured, strikeSpans: spans } }
 }
 
+/** Maps SDK usage to the budget's Usage shape. */
+export function toUsage(u: {
+  input_tokens?: number | null
+  output_tokens?: number | null
+  cache_read_input_tokens?: number | null
+  cache_creation_input_tokens?: number | null
+  cache_creation?: { ephemeral_5m_input_tokens?: number | null; ephemeral_1h_input_tokens?: number | null } | null
+}): Usage {
+  return {
+    input_tokens: u.input_tokens ?? 0,
+    output_tokens: u.output_tokens ?? 0,
+    cache_read_input_tokens: u.cache_read_input_tokens ?? 0,
+    ...(u.cache_creation
+      ? {
+          cache_creation: {
+            ephemeral_5m_input_tokens: u.cache_creation.ephemeral_5m_input_tokens ?? 0,
+            ephemeral_1h_input_tokens: u.cache_creation.ephemeral_1h_input_tokens ?? 0,
+          },
+        }
+      : u.cache_creation_input_tokens
+        ? { cache_creation_input_tokens: u.cache_creation_input_tokens }
+        : {}),
+  } as Usage
+}
+
 export class AnthropicModel implements InterviewModel {
   private readonly client: Anthropic
 
@@ -163,21 +188,7 @@ export class AnthropicModel implements InterviewModel {
     const msg = await stream.finalMessage()
     const u = msg.usage
     // Note: if a fallback model served the turn, its tokens are still priced at Opus rates here.
-    const usage: Usage = {
-      input_tokens: u.input_tokens ?? 0,
-      output_tokens: u.output_tokens ?? 0,
-      cache_read_input_tokens: u.cache_read_input_tokens ?? 0,
-      ...(u.cache_creation
-        ? {
-            cache_creation: {
-              ephemeral_5m_input_tokens: u.cache_creation.ephemeral_5m_input_tokens ?? 0,
-              ephemeral_1h_input_tokens: u.cache_creation.ephemeral_1h_input_tokens ?? 0,
-            },
-          }
-        : u.cache_creation_input_tokens
-          ? { cache_creation_input_tokens: u.cache_creation_input_tokens }
-          : {}),
-    } as Usage
+    const usage = toUsage(u)
     if (msg.stop_reason === 'refusal') return { reply: COPY.modelRefusal, sidecar: empty(), usage }
     const text = msg.content.map((b) => (b.type === 'text' ? b.text : '')).join('')
     if (msg.stop_reason === 'max_tokens') return { reply: COPY.modelGlitch, sidecar: empty(), usage }

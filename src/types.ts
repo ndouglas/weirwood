@@ -40,6 +40,10 @@ export type EventName =
   | 'unconsented_discard'
   | 'persist_failed'
   | 'web_error'
+  | 'analysis_done'
+  | 'analysis_skipped'
+  | 'analysis_failed'
+  | 'analysis_run'
 
 export type CapturedFields = {
   pDoom?: number | 'declined'

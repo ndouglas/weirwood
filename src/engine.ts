@@ -8,6 +8,7 @@
 // handle() on "yes". It is idempotent: a retry finds the quotes gone and rejects them.
 
 import type Database from 'better-sqlite3'
+import { approvalSentKey } from './analysis/approval.js'
 import { costUsd, type Budget } from './budget.js'
 import type { Keyring } from './crypto.js'
 import { validateCaptured } from './engine/fields.js'
@@ -143,9 +144,13 @@ export class Engine {
         return reply({ link: 'intake' })
       case 'awaiting_consent':
         return reply({ link: 'consent' })
-      case 'done':
+      case 'done': {
+        const open = this.d.publishedAt === null || now < this.d.publishedAt.getTime()
+        // COPY.approvalRequest promises a fresh link on "link" while the approval is outstanding.
+        if (cmd === 'link' && open && this.d.db.prepare('SELECT 1 FROM meta WHERE key = ?').get(approvalSentKey(p.id))) return reply({ link: 'approve' })
         if (cmd !== 'change') return reply({ text: COPY.doneHelp })
-        return this.d.publishedAt === null || now < this.d.publishedAt.getTime() ? reply({ link: 'consent' }) : reply({ text: COPY.changeAfterPublish })
+        return open ? reply({ link: 'consent' }) : reply({ text: COPY.changeAfterPublish })
+      }
     }
     if (cmd === 'pause') return reply({ text: COPY.pauseAck })
     if (cmd === 'link') return reply({ text: COPY.noLinkNow })

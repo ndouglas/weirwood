@@ -3,7 +3,7 @@ import type { Keyring } from '../crypto.js'
 import type { Participants } from './participants.js'
 
 /** A message for the participant: text, or a link the loop resolves to a fresh URL (Task 11). */
-export type Outbound = { text: string } | { link: 'intake' | 'consent' }
+export type Outbound = { text: string } | { link: 'intake' | 'consent' | 'approve' }
 
 /**
  * Messages waiting to go out. Each row is sealed with the participant's key and bound to its

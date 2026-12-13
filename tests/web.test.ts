@@ -3,6 +3,7 @@ import { Budget } from '../src/budget.js'
 import { COPY, TIER_SUMMARY } from '../src/guide/copy.js'
 import { AGENT_ANSWER, HUMAN_ANSWER, INTAKE_AGENT, INTAKE_HUMAN, PREFER_NOT } from '../src/guide/guide.js'
 import { Metrics } from '../src/metrics.js'
+import { DerivedStore } from '../src/store/derived.js'
 import { Participants } from '../src/store/participants.js'
 import { Tokens } from '../src/tokens.js'
 import { buildApp, buildMetricsApp } from '../src/web/server.js'
@@ -15,12 +16,13 @@ const DELETE_BY = new Date(Date.UTC(2027, 5, 30))
 function setup(opts: { publishedAt?: Date | null } = {}) {
   const db = tempDb()
   const participants = new Participants(db, testKeyring())
+  const derived = new DerivedStore(db, participants, testKeyring())
   const tokens = new Tokens(db)
   const budget = new Budget(db, { timezone: 'America/New_York' })
   const metrics = new Metrics(db, budget)
   const calls = { kick: [] as string[], notify: [] as { pid: string; text: string }[], discard: [] as string[] }
   const app = buildApp({
-    db, participants, tokens, metrics,
+    db, participants, derived, tokens, metrics,
     kick: async (pid) => void calls.kick.push(pid),
     notify: (pid, text) => void calls.notify.push({ pid, text }),
     discard: async (pid) => {
@@ -41,7 +43,7 @@ function setup(opts: { publishedAt?: Date | null } = {}) {
     for (const [k, v] of Object.entries(form)) for (const x of Array.isArray(v) ? v : [v]) body.append(k, x)
     return app.request(path, { method: 'POST', body })
   }
-  return { db, participants, tokens, budget, metrics, calls, app, make, post }
+  return { db, participants, derived, tokens, budget, metrics, calls, app, make, post }
 }
 
 const humanForm = (over: Record<string, string | string[]> = {}): Record<string, string | string[]> => {
@@ -205,7 +207,7 @@ describe('intake', () => {
     const out: string[] = []
     const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((c: string) => (out.push(String(c)), true)) as never)
     try {
-      const app = buildApp({ db: s.db, participants: s.participants, tokens: s.tokens, metrics: s.metrics,
+      const app = buildApp({ db: s.db, participants: s.participants, derived: s.derived, tokens: s.tokens, metrics: s.metrics,
         kick: () => Promise.reject(new Error('SECRET')), notify: () => {}, discard: async () => {}, deleteBy: DELETE_BY, publishedAt: null, clock: () => NOW })
       const r = await app.request(`/intake/${t}`, { method: 'POST', body: new URLSearchParams(humanForm() as Record<string, string>) })
       expect(r.status).toBe(200)
@@ -291,7 +293,7 @@ describe('consent', () => {
     const s = setup()
     const pid = s.make('did:plc:a', 'awaiting_consent')
     const t = s.tokens.issue(pid, 'consent', NOW)
-    const app = buildApp({ db: s.db, participants: s.participants, tokens: s.tokens, metrics: s.metrics,
+    const app = buildApp({ db: s.db, participants: s.participants, derived: s.derived, tokens: s.tokens, metrics: s.metrics,
       kick: async () => {}, notify: () => {}, discard: async () => {}, deleteBy: DELETE_BY, publishedAt: null, clock: () => NOW })
     await app.request(`/consent/${t}`, { method: 'POST', body: new URLSearchParams({ tier: 'discard' }) })
     expect(s.participants.pendingDiscards()).toEqual([pid]) // the fired discard never ran

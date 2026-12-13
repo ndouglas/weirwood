@@ -25,8 +25,8 @@ const graphemes = (s: string): number => [...segmenter.segment(s)].length
 const MAX_QUOTES = 5
 const STRUCK = '[struck]'
 
-const QUOTE_TIERS: Tier[] = ['quotes', 'transcript', 'idgaf']
-const TRANSCRIPT_TIERS: Tier[] = ['transcript', 'idgaf']
+export const QUOTE_TIERS: Tier[] = ['quotes', 'transcript', 'idgaf']
+export const TRANSCRIPT_TIERS: Tier[] = ['transcript', 'idgaf']
 
 export type SealedDeps = {
   db: Database.Database
@@ -101,7 +101,7 @@ export function shapeDerived(raw: unknown, tier: Tier, turns: Turn[], ownDid = '
   return out
 }
 
-const attemptsKey = (pid: string): string => `loop:analysis_attempts:${pid}`
+export const analysisAttemptsKey = (pid: string): string => `loop:analysis_attempts:${pid}`
 
 /**
  * Codes every finished participant with a tier and no derived row yet. Idempotent. Logs counts only.
@@ -129,7 +129,7 @@ export async function runSealedAnalysis(deps: SealedDeps): Promise<{ processed: 
         if (deps.derived.put(p.id, EMPTY_DERIVED)) processed++
         continue
       }
-      const attempts = Number((getAttempts.get(attemptsKey(p.id)) as { value: string } | undefined)?.value ?? 0)
+      const attempts = Number((getAttempts.get(analysisAttemptsKey(p.id)) as { value: string } | undefined)?.value ?? 0)
       if (attempts >= MAX_ATTEMPTS) {
         exhausted++
         continue
@@ -139,7 +139,7 @@ export async function runSealedAnalysis(deps: SealedDeps): Promise<{ processed: 
         capped = true
         break
       }
-      bump.run(attemptsKey(p.id))
+      bump.run(analysisAttemptsKey(p.id))
       // System turns never reach the model (R3). Intake is not in the transcript and is never sent.
       const turns = deps.transcript.all(p.id).filter((t) => t.role !== 'system')
       let res

@@ -209,7 +209,11 @@ export class Participants {
    */
   discard(id: string): void {
     this.db.transaction(() => {
-      this.db.prepare('DELETE FROM participants WHERE id = ?').run(id)
+      const gone = this.db.prepare('DELETE FROM participants WHERE id = ? RETURNING tier').get(id) as { tier: Tier | null } | undefined
+      // Someone who had chosen a tier may be in the last export: it is now out of date (Task 14).
+      if (gone?.tier) {
+        this.db.prepare("INSERT OR REPLACE INTO meta (key, value) SELECT 'reexport_needed', '1' WHERE EXISTS (SELECT 1 FROM meta WHERE key = 'exported_at')").run()
+      }
       // Engine and loop state (src/engine/state.ts, src/loop/inbound.ts) live in meta, which has no foreign key to cascade.
       this.db.prepare("DELETE FROM meta WHERE key LIKE 'engine:%:' || ? OR key LIKE 'loop:%:' || ?").run(id, id)
     })()

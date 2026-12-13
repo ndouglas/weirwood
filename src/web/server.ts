@@ -6,21 +6,25 @@
 import type Database from 'better-sqlite3'
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
+import { applyApproval, approvalItems, approvalSentKey, cutPhrases, markReexportIfExported, type ApprovalItems } from '../analysis/approval.js'
+import { analysisAttemptsKey } from '../analysis/sealed.js'
 import { COPY } from '../guide/copy.js'
 import { AGENT_ANSWER, choicesFor, HUMAN_ANSWER, INTAKE_AGENT, INTAKE_HUMAN, PREFER_NOT, SECTION_ORDER, type IntakeQuestion } from '../guide/guide.js'
 import { log } from '../log.js'
 import type { Metrics } from '../metrics.js'
-import type { Participants } from '../store/participants.js'
+import type { DerivedStore } from '../store/derived.js'
+import { pidTag, type Participants } from '../store/participants.js'
 import type { Tokens, TokenKind } from '../tokens.js'
 import type { IntakeAnswers, Section, Tier } from '../types.js'
 import {
-  aboutPage, approvePlaceholderPage, consentDonePage, consentPage, CSP, discardedPage, expiredPage, formatDate, intakeDonePage,
-  intakePage, invalidPage, MAX_TEXT, messagePage, notYetPage, TIER_ORDER,
+  aboutPage, approveClosedPage, approveDonePage, approvePage, consentDonePage, consentPage, CSP, discardedPage, expiredPage, formatDate, intakeDonePage,
+  intakePage, invalidPage, MAX_CUT, MAX_TEXT, messagePage, notYetPage, TIER_ORDER,
 } from './pages.js'
 
 export type WebDeps = {
   db: Database.Database
   participants: Participants
+  derived: DerivedStore
   tokens: Tokens
   metrics: Pick<Metrics, 'consented'>
   /** R6: callbacks into the Loop, not the Loop itself. */
@@ -225,13 +229,25 @@ export function buildApp(deps: WebDeps): Hono {
 
     const ok = deps.db.transaction(() => {
       const pid = deps.tokens.redeem(c.req.param('t') ?? '', 'consent', now())
-      if (pid !== r.pid || !consentOpen(deps.participants.get(pid).section)) return false
+      if (pid !== r.pid) return false
+      const before = deps.participants.get(pid)
+      if (!consentOpen(before.section)) return false
       if (t === 'discard') {
         // Durable: if the process dies before the fired discard runs, the Loop's next tick finishes it.
+        // (Participants.discard flags a re-export.)
         deps.participants.markDiscardPending(pid)
         return true
       }
       deps.participants.setTier(pid, t, credit === '1')
+      // R8: a choice made after an export makes it stale. A different tier also invalidates the
+      // analysis (re-derived under the new tier) and with it any approval and approve link.
+      markReexportIfExported(deps.db)
+      if (before.tier !== t) {
+        deps.derived.clear(pid)
+        // A fresh derivation gets fresh attempts (Task 13 caps them per participant).
+        deps.db.prepare('DELETE FROM meta WHERE key IN (?, ?)').run(approvalSentKey(pid), analysisAttemptsKey(pid))
+        deps.tokens.revoke(pid, 'approve')
+      }
       deps.participants.setSection(pid, 'done')
       // Inside the transaction: if the goodbye can't be queued, the choice isn't recorded and the link still works.
       deps.notify(
@@ -253,8 +269,60 @@ export function buildApp(deps: WebDeps): Hono {
     return c.html(consentDonePage(t))
   })
 
-  // ---- approve (Task 14 fills the body) ----
-  app.on(['GET', 'POST'], '/approve/:t', (c) => (deps.tokens.peek(c.req.param('t') ?? '', 'approve', now()) ? c.html(approvePlaceholderPage()) : expired(c)))
+  // ---- approve ----
+  // Open while the participant is done, at quotes or above, with a coded row not yet approved, and
+  // before publication (Review Focus 4: an approval after publication could never reach the report).
+  const published = () => deps.publishedAt !== null && now() >= deps.publishedAt.getTime()
+  const approvable = (pid: string): ApprovalItems | null => {
+    const p = deps.participants.get(pid)
+    return p.section === 'done' ? approvalItems(p.tier, deps.derived.get(pid)) : null
+  }
+  const approveLookup = (c: Context): { pid: string; items: ApprovalItems } | { page: Response } => {
+    const pid = deps.tokens.peek(c.req.param('t') ?? '', 'approve', now())
+    if (!pid) return { page: expired(c) }
+    if (published()) return { page: html(c, approveClosedPage(), 410) }
+    let items: ApprovalItems | null
+    try {
+      items = approvable(pid)
+    } catch {
+      return { page: expired(c) }
+    }
+    return items ? { pid, items } : { page: expired(c) }
+  }
+
+  app.get('/approve/:t', (c) => {
+    const r = approveLookup(c)
+    return 'page' in r ? r.page : c.html(approvePage(r.items))
+  })
+
+  app.post('/approve/:t', async (c) => {
+    const r = approveLookup(c)
+    if ('page' in r) return r.page
+    const body = await readBody(c)
+    if (!body || Object.keys(body).some((k) => k !== 'q' && k !== 'transcript' && k !== 'cut')) return html(c, invalidPage(), 400)
+    const qs = body.q === undefined ? [] : Array.isArray(body.q) ? body.q : [body.q]
+    if (qs.some((q) => !/^\d{1,2}$/.test(q) || Number(q) >= r.items.quotes.length) || new Set(qs).size !== qs.length) return html(c, invalidPage(), 400)
+    if (body.transcript !== undefined && (body.transcript !== '1' || r.items.transcript === null)) return html(c, invalidPage(), 400)
+    if (body.cut !== undefined && (typeof body.cut !== 'string' || body.cut.length > MAX_CUT)) return html(c, invalidPage(), 400)
+    const choice = { quotes: qs.map(Number), transcript: body.transcript === '1', cut: cutPhrases(typeof body.cut === 'string' ? body.cut : '') }
+
+    // Redeem and write in one transaction, re-checking everything against the row as it is now.
+    const stored = deps.db.transaction(() => {
+      const pid = deps.tokens.redeem(c.req.param('t') ?? '', 'approve', now())
+      if (pid !== r.pid || published()) return null
+      const p = deps.participants.get(pid)
+      const d = deps.derived.get(pid)
+      if (p.section !== 'done' || !p.tier || !d || !approvalItems(p.tier, d)) return null
+      const next = applyApproval(d, p.tier, choice)
+      if (!deps.derived.replace(pid, next)) return null
+      deps.db.prepare('DELETE FROM meta WHERE key = ?').run(approvalSentKey(pid))
+      markReexportIfExported(deps.db)
+      return next.approved!
+    })()
+    if (!stored) return expired(c)
+    log.event('approval_recorded', { pid: pidTag(r.pid), quotes: stored.quotes.length, transcript: stored.transcript, cuts: choice.cut.length })
+    return c.html(approveDonePage())
+  })
 
   app.notFound((c) => c.text('Not found', 404))
   app.onError((e, c) => {

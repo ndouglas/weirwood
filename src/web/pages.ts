@@ -1,5 +1,7 @@
-// Server-rendered HTML. No scripts, no transcript, no captured field: pages show only static copy,
-// the intake and consent forms, and the deletion date. Everything interpolated goes through esc().
+// Server-rendered HTML. No scripts, no captured field. Pages show static copy, the intake and consent
+// forms and the deletion date; the one exception is the approve page, which shows a participant their
+// own quote candidates and anonymized transcript (behind their one-time link). Everything
+// interpolated goes through esc().
 
 import { createHash } from 'node:crypto'
 import { COPY, TIER_SUMMARY } from '../guide/copy.js'
@@ -31,7 +33,8 @@ h1{font-size:1.6rem}h2{font-size:1.2rem;margin-top:2rem}fieldset{border:1px soli
 legend{font-weight:bold}label{display:block;margin:.3rem 0}textarea{width:100%;font:inherit}
 button{font:inherit;padding:.5rem 1.2rem;margin-top:1rem}.note{color:#555;font-size:.9rem}
 .tier{border:1px solid #cfc8b8;padding:.4rem .8rem;margin:.6rem 0}.credit{margin-left:1.5rem}
-form:not(:has(#tier-idgaf:checked)) .credit{opacity:.45}`
+form:not(:has(#tier-idgaf:checked)) .credit{opacity:.45}
+.tr{white-space:pre-wrap;border:1px solid #cfc8b8;padding:.6rem 1rem;background:#fff;max-height:30rem;overflow:auto}`
 
 /** Strict CSP: no scripts, no frames, no network; the one stylesheet is allowed by hash. */
 export const CSP = `default-src 'none'; style-src 'sha256-${createHash('sha256').update(CSS).digest('base64')}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`
@@ -142,4 +145,34 @@ export const consentDonePage = (tier: Tier): string =>
   messagePage('Recorded', `${TIER_SUMMARY[tier]} A confirmation is on its way to your DMs.`)
 export const discardedPage = (): string =>
   messagePage('Deleted', 'Everything from your interview is being deleted from the server now, and the conversation is being cleared on my side. Thank you for your time.')
-export const approvePlaceholderPage = (): string => messagePage('Nothing to approve yet', 'This page opens when the report is nearly ready.')
+// ---- approve ----
+
+/** Longest "anything else to cut" field accepted. */
+export const MAX_CUT = 4000
+
+export function approvePage(items: { quotes: string[]; transcript: string | null }): string {
+  const quotes = items.quotes.length
+    ? `<fieldset><legend>Quotes we'd like to use</legend><p class="note">Each would run anonymously, never next to anything about who you are.</p>${items.quotes
+        .map((q, i) => `<label><input type="checkbox" name="q" value="${i}"> &ldquo;${esc(q)}&rdquo;</label>`)
+        .join('')}</fieldset>`
+    : ''
+  const transcript =
+    items.transcript !== null
+      ? `<fieldset><legend>Your anonymized transcript</legend><p class="note">P is you, I is the interviewer.</p><div class="tr">${esc(items.transcript)}</div>
+<label><input type="checkbox" name="transcript" value="1"> Publish this anonymized transcript (with the cuts below applied)</label></fieldset>`
+      : ''
+  return layout(
+    'Approve',
+    `<h1>Check before anything runs</h1>
+<p>Only what you tick is used. Leave a box unticked and that item is left out. You can do this once, so take your time.</p>
+<form method="post">${quotes}${transcript}
+<fieldset><legend>Anything else to cut?</legend><p class="note">One word or phrase per line, at least 3 characters. Each is replaced with [struck] in the transcript, and any quote containing it is dropped, ticked or not.</p>
+<textarea name="cut" rows="4" maxlength="${MAX_CUT}"></textarea></fieldset>
+<button type="submit">Confirm</button></form>`,
+  )
+}
+
+export const approveDonePage = (): string =>
+  messagePage('Recorded', "Thank you. Only what you ticked will be used, with your cuts applied. There's nothing more to do.")
+export const approveClosedPage = (): string =>
+  messagePage('The report is out', COPY.changeAfterPublish)

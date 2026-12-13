@@ -44,10 +44,15 @@ export class Tokens {
       .get(hashOf(token), kind, now) as { participant_id: string } | undefined
     return r?.participant_id ?? null
   }
+
+  /** Kill every live token of this kind for the participant (e.g. approve links after a tier change). */
+  revoke(pid: string, kind: TokenKind): void {
+    this.db.prepare('DELETE FROM tokens WHERE participant_id = ? AND kind = ?').run(pid, kind)
+  }
 }
 
 /** The Loop's `linkFor` (Task 10): `${baseUrl}/${kind}/${token}`, a fresh token each call. */
 export function makeLinkFor(tokens: Tokens, baseUrl: string, clock: () => number = Date.now) {
   const base = baseUrl.replace(/\/$/, '')
-  return (pid: string, kind: 'intake' | 'consent'): string => `${base}/${kind}/${tokens.issue(pid, kind, clock())}`
+  return (pid: string, kind: TokenKind): string => `${base}/${kind}/${tokens.issue(pid, kind, clock())}`
 }

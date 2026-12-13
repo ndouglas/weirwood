@@ -157,6 +157,17 @@ export class Loop {
     this.outbox.enqueue(pid, { text }, now)
   }
 
+  /**
+   * Queue several messages in one transaction, resolving any `{link}` to a fresh URL first (as run()
+   * does), so the outbox stores the final text. `also` runs in the same transaction (e.g. a marker).
+   */
+  notifyItems(pid: string, items: Outbound[], now: number = this.clock(), also?: () => void): void {
+    this.d.db.transaction(() => {
+      for (const o of items) this.outbox.enqueue(pid, 'link' in o ? { text: this.d.linkFor(pid, o.link) } : o, now)
+      also?.()
+    })()
+  }
+
   /** The one discard entry point (R5): delete everything, send the farewell, then best-effort leave the DM thread. */
   discard(pid: string, farewell: string = COPY.stopDone): Promise<void> {
     return this.serial(() => this.discardNow(pid, farewell))

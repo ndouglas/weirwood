@@ -44,6 +44,10 @@ export type EventName =
   | 'analysis_skipped'
   | 'analysis_failed'
   | 'analysis_run'
+  | 'approval_round'
+  | 'approval_recorded'
+  | 'credit_failed'
+  | 'export_written'
 
 export type CapturedFields = {
   pDoom?: number | 'declined'

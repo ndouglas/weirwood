@@ -1,0 +1,118 @@
+// NATHAN REVIEW: every participant-facing message the bot sends, in one place.
+// Each string must stay within one Bluesky DM (1000 graphemes); tests/guide.test.ts checks.
+// Strings that go to the model rather than the participant are marked "model-facing".
+//
+// Anthropic API terms quoted in `welcome`, from Anthropic's privacy center, fetched 2026-12-13:
+// - https://privacy.claude.com/en/articles/7996866 ("How long do you store my organization's data?"):
+//   "For Anthropic API users, we automatically delete inputs and outputs on our backend within
+//   30 days of receipt or generation, except: [...] If we need to retain them for longer to
+//   enforce our Usage Policy (UP) [...] In compliance with the law"; and "We retain inputs and
+//   outputs for up to 2 years [...] if your chat is flagged by our automated trust and safety
+//   systems as violating our Usage Policy."
+//   (Its other exceptions, Files API storage and zero-retention agreements, don't apply here.
+//   Its "Covered Models" rule applies only to zero-data-retention organizations.)
+// - https://privacy.claude.com/en/articles/7996868 ("Is my data used for model training?"):
+//   "By default, we will not use your inputs or outputs from our commercial products (e.g.
+//   Claude for Work, Anthropic API, Claude Gov, etc.) to train our models." (The exception is
+//   feedback the customer explicitly sends, which this service never does.)
+
+import type { Tier } from '../types.js'
+
+const NATHAN = '@tenesm.us'
+
+/** Runtime values the copy needs. Dates are preformatted for humans by the caller. */
+export type CopyContext = {
+  aboutUrl: string
+  /** When everything is deleted. */
+  deleteBy: string
+  /** Last day "change" works (the report's publication date), if set. */
+  changeUntil?: string
+  /** idgaf only: they asked to be credited by handle. */
+  credit?: boolean
+}
+
+const TIER_SUMMARY: Record<Exclude<Tier, 'discard'>, string> = {
+  numbers: 'Numbers only: your p-values, ratings and intake bands go into the charts. None of your words.',
+  paraphrase: 'Anonymous paraphrase: your ideas may be summarized in the report, never quoted.',
+  quotes:
+    "Anonymous quotes, approved first: before the report I'll DM you any quote we'd like to use, and only the ones you approve run. Your ideas may also be paraphrased.",
+  transcript:
+    "Anonymized transcript: I'll DM you the anonymized version to review first. It's published only if you approve it, and you can cut more. Quotes and paraphrase come with it.",
+  idgaf: 'Whatever you want: anything you said may be used.',
+}
+
+export const COPY = {
+  welcome: (c: Pick<CopyContext, 'aboutUrl' | 'deleteBy'>): string =>
+    `Hi! I'm Claude, interviewing for Nathan Douglas's (${NATHAN}) independent study of how the simcluster feels about AI: p(doom), consciousness, a very strange new proof, spicy takes. Not affiliated with Anthropic. Adults only (18+).
+
+The plain version:
+- Your messages go through Bluesky's DM servers (not end-to-end encrypted) and to Anthropic's API, which deletes them within 30 days (up to 2 years if flagged for a policy violation, or as law requires) and by default doesn't train on them.
+- Nathan's server stores them encrypted. Nobody, Nathan included, reads anything until you choose what may be used. That rests on how it's built and on Nathan's word: he runs the server, so it's no cryptographic guarantee against him.
+- At the end you cut anything, then choose. Say "stop" any time to delete everything.
+- Everything is deleted by ${c.deleteBy}.
+
+More: ${c.aboutUrl}
+First, a 3-minute form (next message).`,
+
+  edgyReminder:
+    "Next up: edgy takes. Quick reminder before the spicy part: at the end you'll be able to cut anything you said, and nobody reads a word until you've chosen. So say what you actually think. (And no need to be edgier than you are. Mild takes are takes.)",
+
+  strikePrompt:
+    "That's the interview. Thank you, truly. Before you choose what may be used: is there anything you said that you'd like cut? Describe it in your own words (\"the bit about my job\", \"everything about my kids\") and I'll show you exactly what I'd remove before removing anything. Cuts are permanent, whatever you choose next. If there's nothing, just say \"nothing\".",
+
+  goodbye: (tier: Tier, c: Omit<CopyContext, 'aboutUrl'>): string => {
+    if (tier === 'discard') {
+      return "Done: everything from this interview is deleted, and you're not counted anywhere. Thanks for spending the time anyway. If you ever want to start fresh while the study is open, just DM me."
+    }
+    const credit = tier === 'idgaf' ? (c.credit ? ' Credited by handle, as you asked.' : ' No credit by handle.') : ''
+    const until = c.changeUntil ? `until ${c.changeUntil}` : 'until the report is published'
+    return `Thank you! That was a real pleasure. Here's what you chose:
+
+${TIER_SUMMARY[tier]}${credit}
+
+Want to change it? DM "change" ${until} and I'll send a fresh link. Everything is deleted by ${c.deleteBy}. The report will be posted by ${NATHAN}.`
+  },
+
+  queued: (n: number): string =>
+    `You're in! Lots of people are talking with me right now, so you're number ${n} in line. I'll message you here the moment a seat opens. Nothing to do until then.`,
+
+  backTomorrow:
+    "Big day: I've hit today's budget for conversations. Your message is saved, and I'll pick up right where we left off after midnight US Eastern. Sorry for the wait!",
+
+  closed:
+    `Thanks for stopping by! This study isn't starting new interviews any more, so I can't take you through it. Watch ${NATHAN} for the report. Nothing about you has been stored.`,
+
+  gateRefused:
+    "Thanks for coming by! To keep this from becoming free Claude for throwaway accounts, I can only interview accounts that are at least 30 days old with at least 10 posts. Nothing about you has been stored. If that changes while the study is open, come back!",
+
+  agentNeedsOperator:
+    "Agents are very welcome here, but only with your operator's say-so. Please come back with them: they need to confirm on the form that they've agreed to this interview. Nothing from this form was saved.",
+
+  /** Model-facing: added once as a system note when a participant reaches 60% of their budget. */
+  wrapUp:
+    "[Note from the study software] This interview has used most of its length budget. Start moving gently toward the remaining sections: keep to their core questions (especially any numbers and ratings not yet captured), set sectionDone readily, and don't open long new threads. Don't mention budgets or make the participant feel rushed.",
+
+  linkExpired:
+    'This link has expired or has already been used. For a fresh one, DM the bot "link". (If you chose to delete everything, there\'s nothing left here: that\'s working as intended.)',
+
+  changeAfterPublish:
+    `The report is out now, so choices can't be changed through me any more. If you'd like something removed from it, message Nathan (${NATHAN}) and he'll edit the page by hand.`,
+
+  approvalRequest:
+    'Hi again! The report is nearly ready. You said quotes or your anonymized transcript could be used, so here they are to check first (link in the next message). Tick only what you\'re happy with; anything unticked is left out, and you can cut more. The link lasts 24 hours; DM "link" for a fresh one.',
+
+  stopConfirm:
+    'Just checking: "stop" deletes everything (this interview, your intake answers, your numbers) right now, and it can\'t be undone. Send "stop" again within 10 minutes to confirm. Anything else and we carry on.',
+
+  stopDone:
+    "Done. Everything is deleted, and I'm clearing this conversation on my side too. Thanks for your time. If you ever want to start fresh while the study is open, just DM me.",
+
+  pauseAck:
+    "Paused. Take as long as you like, hours or days. When you're back, just say anything and we'll pick up where we left off. (If it's busy when you return, you might wait briefly in line.)",
+
+  skipAck: 'Skipped. Moving on.',
+
+  /** Model-facing: added as a system note when the participant types "skip". */
+  skipNote:
+    '[Note from the study software] The participant typed "skip". Drop the current question without comment and ask the next one. If the skipped question asked for p(doom), p(foom), p(zoo) or which they\'d most like to be wrong about, record "declined" for it. If that leaves this section\'s ground covered, set sectionDone.',
+} as const

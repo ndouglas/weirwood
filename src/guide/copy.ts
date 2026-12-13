@@ -91,6 +91,14 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
   closedBeforeStart:
     `Sorry: the study stopped starting new interviews before your turn came up, so I can't take you through it after all. I've deleted everything about you from Nathan's server, your form answers included, and I'm clearing this conversation on my side. Thanks for wanting to take part. Watch ${NATHAN} for the report.`,
 
+  /** Sent once to everyone still in the study when it closes (after the strike prompt, or with the consent link). */
+  wrappingUp:
+    "A heads-up: the study has stopped taking interviews, so we're wrapping up for good. Nothing you've said can be used until you choose what may be, and if you haven't chosen in about three days, everything you told me is deleted automatically. You can also choose \"Discard everything\" on the choice page any time before then.",
+
+  /** Farewell for everyone still undecided when the study's closing period runs out. */
+  unconsentedDiscarded:
+    "The study has closed, and since no choice was made about what may be used, everything you said has been deleted from Nathan's server, your form answers included. I'm clearing this conversation on my side too. Thank you for taking part. Watch " + NATHAN + " for the report.",
+
   /** Sent once when the loop guard pauses a participant (the same messages arriving on repeat). */
   loopPaused:
     "The same messages seem to be arriving on repeat, so I've paused here in case something's stuck in a loop. Send something different whenever you're ready and we'll carry on.",

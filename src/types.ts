@@ -36,6 +36,8 @@ export type EventName =
   | 'rate_limited'
   | 'cursor_seeded'
   | 'closed_before_start'
+  | 'participant_nudged'
+  | 'unconsented_discard'
   | 'persist_failed'
   | 'web_error'
 

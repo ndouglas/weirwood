@@ -50,6 +50,19 @@ export type LoopDeps = {
   metrics?: MetricsSink
 }
 
+/** What the lifecycle may do, handed out only inside the Loop's serial chain (see Loop.exclusive). */
+export type LifecycleOps = {
+  started(pid: string): boolean
+  /** Unprocessed inbound waits for the tick; lifecycle leaves that participant to it. */
+  hasPendingInbound(pid: string): boolean
+  discard(pid: string, farewell: string): Promise<void>
+  /** Move a pre-strike participant into strike via the engine (no model call). False if it threw. */
+  strike(pid: string, now: number): Promise<boolean>
+  nudged(pid: string): boolean
+  /** Enqueue the texts (plus a fresh consent link if asked) and record the nudge, in one transaction. */
+  nudge(pid: string, texts: string[], now: number, withConsentLink: boolean): void
+}
+
 export const TICK_MS = 5000
 /** Participant turns per hour (§9); more waits in `inbound` until the hour rolls. */
 export const TURNS_PER_HOUR = 30
@@ -62,6 +75,7 @@ const RETRY_MS = 2 * 60 * 1000
 const MAX_POLL_PAGES = 50
 const CURSOR_KEY = 'loop:cursor'
 const PRE_STRIKE = SECTION_ORDER.slice(0, SECTION_ORDER.indexOf('strike'))
+const nudgedKey = (pid: string) => `loop:nudged:${pid}`
 const admittedKey = (pid: string) => `loop:admitted:${pid}`
 
 export class Loop {
@@ -145,6 +159,24 @@ export class Loop {
   /** The one discard entry point (R5): delete everything, send the farewell, then best-effort leave the DM thread. */
   discard(pid: string, farewell: string = COPY.stopDone): Promise<void> {
     return this.serial(() => this.discardNow(pid, farewell))
+  }
+
+  /** Run `fn` inside the serial chain, so it never interleaves with a tick, kick or discard. */
+  exclusive<T>(fn: (ops: LifecycleOps) => Promise<T>): Promise<T> {
+    const ops: LifecycleOps = {
+      started: (pid) => this.slots.started(pid),
+      hasPendingInbound: (pid) => this.inbound.pending(pid),
+      discard: (pid, farewell) => this.discardNow(pid, farewell),
+      strike: (pid, now) => this.run(pid, now, () => this.d.engine.forceStrike(pid, null, now), []),
+      nudged: (pid) => this.meta(nudgedKey(pid)) !== null,
+      nudge: (pid, texts, now, withConsentLink) =>
+        this.d.db.transaction(() => {
+          for (const text of texts) this.outbox.enqueue(pid, { text }, now)
+          if (withConsentLink) this.outbox.enqueue(pid, { text: this.d.linkFor(pid, 'consent') }, now)
+          this.setMeta(nudgedKey(pid), '1')
+        })(),
+    }
+    return this.serial(() => fn(ops))
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {

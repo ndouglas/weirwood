@@ -1,0 +1,159 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Budget } from '../src/budget.js'
+import { FakeChat } from '../src/chat.js'
+import { Engine } from '../src/engine.js'
+import { COPY } from '../src/guide/copy.js'
+import { runLifecycle } from '../src/lifecycle.js'
+import { Loop } from '../src/loop.js'
+import { FakeModel } from '../src/model.js'
+import { Participants } from '../src/store/participants.js'
+import { Transcript } from '../src/store/transcript.js'
+import { tempDb, testKeyring } from './helpers.js'
+
+const MIN = 60_000
+const DAY = 24 * 60 * MIN
+const T0 = Date.UTC(2027, 0, 4, 15, 0, 0)
+const GRACE = T0 + 11 * DAY
+const WINDOW = { opens: new Date(T0 - DAY), closes: new Date(T0 + 7 * DAY), graceEnds: new Date(GRACE) }
+const usage = { input_tokens: 1000, output_tokens: 100, cache_read_input_tokens: 0 }
+const OLD = { createdAt: new Date(T0 - 400 * DAY), postsCount: 100 }
+
+function world(shared?: { db: ReturnType<typeof tempDb>; keys: ReturnType<typeof testKeyring>; chat: FakeChat }) {
+  const db = shared?.db ?? tempDb()
+  const keys = shared?.keys ?? testKeyring()
+  const chat = shared?.chat ?? new FakeChat()
+  const participants = new Participants(db, keys)
+  const transcript = new Transcript(db, participants, keys)
+  const budget = new Budget(db, { timezone: 'America/New_York' })
+  let n = 0
+  const model = new FakeModel(() => ({ reply: `reply ${++n}`, sidecar: { sectionDone: false, captured: {} }, usage }))
+  const engine = new Engine({ db, participants, transcript, budget, model, keys, publishedAt: null })
+  const loop = new Loop({
+    db, chat, engine, participants, budget, keys, window: WINDOW,
+    copy: { aboutUrl: 'https://w.test/about', deleteBy: 'June 30, 2027' },
+    linkFor: (_pid, kind) => `https://w.test/${kind}/tok-${Math.random().toString(36).slice(2)}`,
+  })
+  const sentTo = (c: string) => chat.sent.filter((s) => s.convoId === c).map((s) => s.text)
+  const life = (now: number) => runLifecycle(now, { loop, participants, window: WINDOW })
+  return { db, keys, chat, participants, model, loop, sentTo, life }
+}
+type World = ReturnType<typeof world>
+
+async function join(w: World, i: number) {
+  const did = `did:plc:p${i}`
+  const convo = `convo-${i}`
+  w.chat.setProfile(did, OLD)
+  w.chat.queueEvents([{ kind: 'message', convoId: convo, senderDid: did, messageId: `m-${i}`, text: 'hi', sentAt: new Date(T0) }])
+  await w.loop.tick(T0)
+  const pid = w.participants.byDid(did)!.id
+  w.participants.setIntake(pid, {}, false)
+  w.participants.setSection(pid, 'warmup')
+  await w.loop.kick(pid, T0)
+  await w.loop.tick(T0)
+  return { pid, convo }
+}
+
+let stdout: ReturnType<typeof vi.spyOn>
+beforeEach(() => {
+  stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+})
+afterEach(() => stdout.mockRestore())
+
+describe('lifecycle', () => {
+  it('does nothing before GRACE_ENDS', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const a = await join(w, 1)
+    const sent0 = w.sentTo(a.convo).length
+    await w.life(GRACE - MIN)
+    await w.loop.tick(GRACE - MIN)
+    expect(w.participants.get(a.pid).section).toBe('warmup')
+    expect(w.sentTo(a.convo)).toHaveLength(sent0)
+  })
+
+  it('moves a pre-strike participant into strike (not consent) and nudges once, across 3 runs, with no model call', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const a = await join(w, 1)
+    const calls = w.model.requests.length
+    const sent0 = w.sentTo(a.convo).length
+    for (let i = 0; i < 3; i++) {
+      await w.life(GRACE + MIN * (i + 1))
+      await w.loop.tick(GRACE + MIN * (i + 1))
+    }
+    expect(w.participants.get(a.pid).section).toBe('strike')
+    expect(w.sentTo(a.convo).slice(sent0)).toEqual([COPY.strikePrompt, COPY.wrappingUp])
+    expect(w.model.requests.length).toBe(calls)
+  })
+
+  it('a participant already in strike gets the nudge only', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const a = await join(w, 1)
+    w.participants.setSection(a.pid, 'strike')
+    const sent0 = w.sentTo(a.convo).length
+    await w.life(GRACE + MIN)
+    await w.loop.tick(GRACE + MIN)
+    expect(w.sentTo(a.convo).slice(sent0)).toEqual([COPY.wrappingUp])
+    expect(w.participants.get(a.pid).section).toBe('strike')
+  })
+
+  it('awaiting_consent gets the nudge plus a consent link, once, even across a restart', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const a = await join(w, 1)
+    w.participants.setSection(a.pid, 'awaiting_consent')
+    const sent0 = w.sentTo(a.convo).length
+    await w.life(GRACE + MIN)
+    await w.loop.tick(GRACE + MIN)
+    const w2 = world(w) // a new Loop on the same database
+    await w2.life(GRACE + 2 * MIN)
+    await w2.loop.tick(GRACE + 2 * MIN)
+    await w2.life(GRACE + 3 * MIN)
+    await w2.loop.tick(GRACE + 3 * MIN)
+    const out = w.sentTo(a.convo).slice(sent0)
+    expect(out).toHaveLength(2)
+    expect(out[0]).toBe(COPY.wrappingUp)
+    expect(out[1]).toMatch(/^https:\/\/w\.test\/consent\//)
+  })
+
+  it('never-started participants are discarded at GRACE_ENDS with closedBeforeStart, once', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const did = 'did:plc:fresh'
+    w.chat.setProfile(did, OLD)
+    w.chat.queueEvents([{ kind: 'message', convoId: 'c-f', senderDid: did, messageId: 'mf', text: 'hi', sentAt: new Date(T0) }])
+    await w.loop.tick(T0)
+    const pid = w.participants.byDid(did)!.id
+    expect(w.participants.get(pid).section).toBe('awaiting_intake')
+    await w.life(GRACE + MIN)
+    await w.life(GRACE + 2 * MIN)
+    expect(() => w.participants.get(pid)).toThrow()
+    expect(w.sentTo('c-f').filter((t) => t === COPY.closedBeforeStart)).toHaveLength(1)
+  })
+
+  it('at GRACE_ENDS + 3 d everyone not done is discarded with the lifecycle farewell; done is untouched', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const a = await join(w, 1)
+    const b = await join(w, 2)
+    const c = await join(w, 3)
+    w.participants.setSection(a.pid, 'awaiting_consent')
+    w.participants.setSection(b.pid, 'done')
+    w.participants.setTier(b.pid, 'quotes', false)
+    w.participants.setSection(c.pid, 'strike')
+    const calls = w.model.requests.length
+    await w.life(GRACE + 3 * DAY - MIN)
+    expect(w.participants.get(a.pid).section).toBe('awaiting_consent')
+    await w.life(GRACE + 3 * DAY + 1000)
+    expect(() => w.participants.get(a.pid)).toThrow()
+    expect(() => w.participants.get(c.pid)).toThrow()
+    expect(w.participants.get(b.pid).section).toBe('done')
+    expect(w.sentTo(a.convo).at(-1)).toBe(COPY.unconsentedDiscarded)
+    expect(w.sentTo(c.convo).at(-1)).toBe(COPY.unconsentedDiscarded)
+    expect(w.sentTo(b.convo).at(-1)).not.toBe(COPY.unconsentedDiscarded)
+    expect(w.sentTo(a.convo)).not.toContain(COPY.stopDone)
+    expect(w.model.requests.length).toBe(calls)
+    expect((w.db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'loop:nudged:%'").get() as { n: number }).n).toBe(0)
+  })
+})

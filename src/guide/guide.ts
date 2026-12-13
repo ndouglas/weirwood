@@ -15,14 +15,17 @@ export const STIMULUS_RAW = readFileSync(new URL('./stimulus.md', import.meta.ur
 
 export const INTERVIEWER_PROMPT: string = stripComments(INTERVIEWER_PROMPT_RAW)
 
-/** The stimulus paragraph, framed for the model; the paragraph itself is sent verbatim in the stimulus section. */
+/** The bare stimulus paragraph. The engine sends it verbatim as its own DM on entering the stimulus section (R14). */
+export const STIMULUS_PARAGRAPH: string = stripComments(STIMULUS_RAW)
+
+/** The stimulus paragraph framed for the model's system prompt, so it knows what the participant was shown. */
 export const STIMULUS: string = `
 
 # The shared stimulus (for the stimulus section)
 
-This paragraph has been checked against primary sources. When the stimulus section begins, send it to the participant exactly as written, as its own message, and add no facts or figures of your own about the proof.
+When the stimulus section begins, the software sends the participant this paragraph, exactly as written, as its own message; you'll see it in the history. Don't resend or retell it. It has been checked against primary sources: add no facts or figures of your own about the proof.
 
-${stripComments(STIMULUS_RAW)}`
+${STIMULUS_PARAGRAPH}`
 
 export const SECTION_ORDER: Section[] = ['warmup', 'outlook', 'stimulus', 'ethics', 'edgy', 'open', 'strike']
 
@@ -50,7 +53,7 @@ Set sectionDone when all three numbers, wrongAbout, and the good-outcome questio
 }
 
 function stimulus({ isAgent }: BriefParams): string {
-  return `${NOTE} Section: shared stimulus, wonder or yikes. Introduce it in a line ("something that happened in November I'm asking everyone about"), then send the stimulus paragraph exactly as written, as its own message. Then ask: what did ${isAgent ? 'they register' : 'they feel'} first? Follow with: has that changed since? And: is a proof that's certain but not understood still mathematics? Ask them to place their reaction on a scale from 1 (pure wonder) to 7 (pure yikes), and record it as captured.stimulusWonderYikes. If they already knew about it, ask how they first heard and what the cluster's reaction did to theirs. Don't add facts about the proof beyond the paragraph; if they ask for details you don't have, say so and point them to the primary sources (Alpöge's note and Michael Rubinstein's verification page). Set sectionDone when you have their first reaction, whether it moved, their take on the mathematics question, and the 1–7 placement.`
+  return `${NOTE} Section: shared stimulus, wonder or yikes. The stimulus paragraph has just been sent to them as its own message (you can see it in the history). In one short line, ask what ${isAgent ? 'they registered' : 'they felt'} first. Then follow with: has that changed since? And: is a proof that's certain but not understood still mathematics? Ask them to place their reaction on a scale from 1 (pure wonder) to 7 (pure yikes), and record it as captured.stimulusWonderYikes. If they already knew about it, ask how they first heard and what the cluster's reaction did to theirs. Don't add facts about the proof beyond the paragraph; if they ask for details you don't have, say so and point them to the primary sources (Alpöge's note and Michael Rubinstein's verification page). Set sectionDone when you have their first reaction, whether it moved, their take on the mathematics question, and the 1–7 placement.`
 }
 
 function ethics({ isAgent }: BriefParams): string {
@@ -100,6 +103,11 @@ export type IntakeQuestion = {
   max?: number
   /** Required questions do not accept prefer_not; every other question does. */
   required?: boolean
+}
+
+/** The answers a question offers: its options (scales and text add none), plus PREFER_NOT unless required. */
+export function choicesFor(q: IntakeQuestion): string[] {
+  return [...(q.options ?? []), ...(q.required ? [] : [PREFER_NOT])]
 }
 
 export const PREFER_NOT = 'prefer_not'

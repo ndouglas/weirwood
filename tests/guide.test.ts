@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { CARDS, deal } from '../src/guide/deck.js'
 import {
   AGENT_ANSWER, INTAKE_AGENT, INTAKE_HUMAN, INTERVIEWER_PROMPT, INTERVIEWER_PROMPT_RAW, SECTION_ORDER, STIMULUS, STIMULUS_RAW,
-  sectionBrief, stripComments,
+  STIMULUS_PARAGRAPH, PREFER_NOT, choicesFor, sectionBrief, stripComments,
 } from '../src/guide/guide.js'
-import { COPY } from '../src/guide/copy.js'
+import { COPY, TIER_SUMMARY } from '../src/guide/copy.js'
 import type { Tier } from '../src/types.js'
 
 const seg = new Intl.Segmenter('en', { granularity: 'grapheme' })
@@ -68,6 +68,15 @@ describe('intake', () => {
     expect(INTAKE_AGENT.find((q) => q.id === 'operator_consent')?.required).toBe(true)
   })
 
+  it('offers prefer_not on every question except the required ones', () => {
+    for (const q of [...INTAKE_HUMAN, ...INTAKE_AGENT]) {
+      expect(choicesFor(q).includes(PREFER_NOT), q.id).toBe(!q.required)
+      for (const o of q.options ?? []) expect(choicesFor(q)).toContain(o)
+    }
+    expect(INTAKE_HUMAN.filter((q) => q.required).map((q) => q.id)).toEqual(['is_agent'])
+    expect(INTAKE_AGENT.filter((q) => q.required).map((q) => q.id)).toEqual(['is_agent', 'operator_consent'])
+  })
+
   it('routes on the first question, which is the same in both forms', () => {
     expect(INTAKE_HUMAN[0]).toEqual(INTAKE_AGENT[0])
     expect(INTAKE_HUMAN[0].options).toContain(AGENT_ANSWER)
@@ -97,10 +106,20 @@ describe('guide', () => {
     expect(STIMULUS).toContain('175,187 files')
   })
 
-  it('keeps the stimulus paragraph sendable as one interviewer message (under 900 graphemes)', () => {
-    const paragraph = stripComments(STIMULUS_RAW)
-    expect(paragraph.split('\n\n')).toHaveLength(1)
-    expect(graphemes(paragraph)).toBeLessThan(900)
+  it('exports the bare stimulus paragraph, sendable by code as one DM, and keeps it in the model context', () => {
+    expect(STIMULUS_PARAGRAPH).toBe(stripComments(STIMULUS_RAW))
+    expect(STIMULUS_PARAGRAPH).not.toContain('<!--')
+    expect(STIMULUS_PARAGRAPH.split('\n')).toHaveLength(1)
+    expect(graphemes(STIMULUS_PARAGRAPH)).toBeLessThanOrEqual(1000)
+    expect(STIMULUS_PARAGRAPH).toContain('Luke Sernau and colleagues')
+    expect(STIMULUS).toContain(STIMULUS_PARAGRAPH)
+  })
+
+  it('has the model react to the stimulus code already sent, under an unconditional length rule (R14)', () => {
+    const brief = sectionBrief('stimulus', { isAgent: false, dealt: [] })
+    expect(brief).toContain('has just been sent to them as its own message')
+    expect(brief).not.toMatch(/send the stimulus/i)
+    expect(INTERVIEWER_PROMPT).not.toContain('can be the long one')
   })
 
   it('puts the dealt cards, with ids, into the edgy brief', () => {
@@ -175,5 +194,16 @@ describe('copy', () => {
     expect(COPY.goodbye('quotes', ctx)).toContain(ctx.changeUntil)
     expect(COPY.goodbye('discard', ctx)).not.toContain('change')
     expect(COPY.queued(3)).toContain('3')
+    expect(COPY.goodbye('transcript', ctx)).toContain(TIER_SUMMARY.transcript)
+    expect(TIER_SUMMARY.transcript).toMatch(/quotes are still sent to you to approve/)
+  })
+
+  it('has a summary line for every tier, for the goodbye and the consent page', () => {
+    expect(Object.keys(TIER_SUMMARY).sort()).toEqual([...tiers].sort())
+    for (const t of tiers) expect(graphemes(TIER_SUMMARY[t])).toBeLessThanOrEqual(1000)
+  })
+
+  it('scopes "stop" to what Nathan can delete', () => {
+    expect(COPY.welcome(ctx)).toContain(`delete it all from Nathan's server`)
   })
 })

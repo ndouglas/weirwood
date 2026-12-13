@@ -3,16 +3,16 @@
 // one step along SECTION_ORDER and never past strike. Only the strike flow reaches awaiting_consent.
 //
 // handle()/begin() compute (one model call, no writes); apply() writes everything in one
-// transaction (R4). The one exception is the strike confirmation: Transcript.redact runs VACUUM,
-// which can't run in a transaction, so it runs in handle() on "yes". It is idempotent: a retry
-// finds the quotes gone and rejects them.
+// transaction (R4) and refuses to apply the same effects twice. The one exception is the strike
+// confirmation: Transcript.redact runs VACUUM, which can't run in a transaction, so it runs in
+// handle() on "yes". It is idempotent: a retry finds the quotes gone and rejects them.
 
 import type Database from 'better-sqlite3'
 import { costUsd, type Budget } from './budget.js'
 import type { Keyring } from './crypto.js'
 import { validateCaptured } from './engine/fields.js'
 import { EngineState, type Span } from './engine/state.js'
-import { excerptMessages, splitForDm } from './engine/text.js'
+import { excerptMessages, graphemes, splitForDm } from './engine/text.js'
 import { COPY } from './guide/copy.js'
 import { CARDS, deal } from './guide/deck.js'
 import { SECTION_ORDER, sectionBrief, STIMULUS_PARAGRAPH } from './guide/guide.js'
@@ -30,7 +30,8 @@ export type NewTurn = { role: Role; text: string; section: Section }
  * What one inbound message (or begin) does. R4's shape, plus:
  * - `now`: the time used throughout (turn timestamps, spend day, processed_at);
  * - `stopAt`: set (a time) or clear (null) the pending "stop" confirmation;
- * - `pendingStrike`: set or clear the strike spans awaiting "yes".
+ * - `pendingStrike`: set or clear the strike spans awaiting "yes";
+ * - `begin`: these are begin()'s effects (apply refuses them once the transcript has turns).
  * Turns not yet stored are referred to by provisional ids: turns[i] is -(i + 1). The model sees those
  * ids in strike (R13 labels), so a span may cut the very message that describes the cut; apply()
  * maps them to real ids.
@@ -47,6 +48,7 @@ export type Effects = {
   discard?: boolean
   stopAt?: number | null
   pendingStrike?: Span[] | null
+  begin?: boolean
 }
 
 export type EngineDeps = {
@@ -62,6 +64,24 @@ export type EngineDeps = {
 }
 
 const STOP_WINDOW_MS = 10 * 60 * 1000
+/**
+ * Model calls allowed in the strike section. Strike runs past the per-participant ceiling (cuts must
+ * stay possible), so this bounds it instead; then the participant goes on to consent.
+ */
+export const STRIKE_MAX_CALLS = 12
+const STRUCK = '[struck]'
+/** Whole-message command form: trimmed, lowercased, trailing punctuation dropped ("Stop." is stop). */
+const normalize = (text: string): string => text.trim().toLowerCase().replace(/[\s\p{P}]+$/u, '')
+const YES = new Set(['yes', 'y', 'yep', 'yeah', 'yup', 'sure', 'ok', 'okay', 'do it', 'please'])
+const NO = new Set(['no', 'n', 'nope', 'not that'])
+/** An answer to the strike confirmation, tolerant of punctuation, emoji and "yes, …"; null if neither. */
+function confirmation(text: string): 'yes' | 'no' | null {
+  const raw = text.trim().toLowerCase()
+  if (raw.startsWith('👍')) return 'yes'
+  const w = raw.replace(/[\s\p{P}\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F\u200D]+$/u, '')
+  if (YES.has(w) || /^yes\b/.test(w)) return 'yes'
+  return NO.has(w) ? 'no' : null
+}
 const PRE_STRIKE = SECTION_ORDER.slice(0, SECTION_ORDER.indexOf('strike'))
 
 const say = (text: string): Outbound[] => splitForDm(text).map((t) => ({ text: t }))
@@ -86,12 +106,12 @@ export class Engine {
     const turns: NewTurn[] = [{ role: 'system', text: this.brief('warmup', p), section: 'warmup' }]
     const r = await this.call([], turns, 'warmup', now)
     turns.push({ role: 'interviewer', text: r.reply, section: 'warmup' })
-    return { now, turns, section: 'warmup', fields: validateCaptured(r.captured, p.dealt), spendUsd: r.spendUsd, outbound: say(r.reply) }
+    return { now, begin: true, turns, section: 'warmup', fields: validateCaptured(r.captured, p.dealt), spendUsd: r.spendUsd, outbound: say(r.reply) }
   }
 
   async handle(pid: string, text: string, now: number): Promise<Effects> {
     const p = this.d.participants.get(pid)
-    const cmd = text.trim().toLowerCase()
+    const cmd = normalize(text)
     const stopAt = this.state.stopAt(pid)
     if (cmd === 'stop') {
       if (stopAt !== null && now - stopAt <= STOP_WINDOW_MS) return { now, turns: [], outbound: [{ text: COPY.stopDone }], discard: true }
@@ -161,19 +181,27 @@ export class Engine {
       { role: 'participant', text, section: 'strike' },
       { role: 'interviewer', text: t, section: 'strike' },
     ]
-    if (pending && cmd === 'yes') {
-      // Sent DMs may quote the struck words (the excerpts did); drop them so redact's VACUUM scrubs them too.
-      this.outbox.deleteSent(p.id)
-      this.d.transcript.redact(p.id, pending)
-      return { now, turns: pair(COPY.strikeDone), outbound: say(COPY.strikeDone), pendingStrike: null }
+    const toConsent = (pre: Outbound[] = []): Effects => ({ now, turns: [], section: 'awaiting_consent', outbound: [...pre, { link: 'consent' }], pendingStrike: null })
+    if (pending) {
+      const answer = confirmation(text)
+      if (answer === 'yes') {
+        // Every outbox row may quote the struck words (the excerpts did, sent or still queued), and the
+        // participant has answered them: drop them all so redact's VACUUM scrubs them too.
+        this.outbox.deleteAll(p.id)
+        this.d.transcript.redact(p.id, pending)
+        return { now, turns: pair(COPY.strikeDone), outbound: say(COPY.strikeDone), pendingStrike: null }
+      }
+      if (answer === 'no') return { now, turns: pair(COPY.strikeAgain), outbound: say(COPY.strikeAgain), pendingStrike: null }
+      // Anything else, "done" included, gets the question again: a pending cut is never dropped silently.
+      return { now, turns: [], outbound: excerptMessages(pending.map((x) => x.quote)).map((t) => ({ text: t })) }
     }
-    if (pending && cmd === 'no') return { now, turns: pair(COPY.strikeAgain), outbound: say(COPY.strikeAgain), pendingStrike: null }
-    if (cmd === 'nothing' || cmd === 'done' || (!pending && cmd === 'no')) {
-      return { now, turns: [], section: 'awaiting_consent', outbound: [{ link: 'consent' }], pendingStrike: null }
-    }
+    if (cmd === 'nothing' || cmd === 'done' || cmd === 'no' || cmd === 'nope') return toConsent()
 
-    if (!this.d.budget.status(now).dailyOpen) return this.deferred(now)
     const history = this.d.transcript.all(p.id)
+    const fixed = new Set<string>([COPY.strikePrompt, COPY.strikeDone, COPY.strikeAgain])
+    const calls = history.filter((t) => t.section === 'strike' && t.role === 'interviewer' && !fixed.has(t.text)).length
+    if (calls >= STRIKE_MAX_CALLS) return toConsent([{ text: COPY.strikeLimit }])
+    if (!this.d.budget.status(now).dailyOpen) return this.deferred(now)
     const turns: NewTurn[] = [{ role: 'participant', text, section: 'strike' }]
     if (this.briefDue(history, 'strike')) turns.push({ role: 'system', text: this.brief('strike', p), section: 'strike' })
     const r = await this.call(history, turns, 'strike', now)
@@ -181,7 +209,7 @@ export class Engine {
     const spans = validSpans(r.strikeSpans, [...history, ...provisional(turns, now)])
     if (spans.length === 0) return { now, turns, outbound: say(r.reply), spendUsd: r.spendUsd, pendingStrike: null }
     const outbound = [...say(r.reply), ...excerptMessages(spans.map((x) => x.quote)).map((t) => ({ text: t }))]
-    // The excerpts are sent but not stored as turns: redaction applies only to participant turns (R3).
+    // The excerpts are sent but not stored as turns, so the transcript gains no extra copy to strike.
     return { now, turns, outbound, spendUsd: r.spendUsd, pendingStrike: spans }
   }
 
@@ -210,14 +238,22 @@ export class Engine {
     }
   }
 
-  apply(pid: string, e: Effects, inboundIds: number[]): void {
+  /**
+   * Apply `e` in one transaction. Returns false, writing nothing, if these effects are stale: an
+   * inbound message was already processed (or is gone), or begin's effects meet a started transcript.
+   * Discard effects write nothing: the loop sends e.outbound directly, then Loop.discard (R5), whose
+   * Participants.discard also clears the engine's meta state. A crash in between just discards on retry.
+   */
+  apply(pid: string, e: Effects, inboundIds: number[]): boolean {
     const { db, participants, transcript, budget } = this.d
-    db.transaction(() => {
-      if (e.discard) {
-        // The loop sends e.outbound directly and then Loop.discard (R5); outbox rows would cascade away.
-        this.state.clear(pid)
-        return
+    if (e.discard) return true
+    return db.transaction((): boolean => {
+      if (inboundIds.length) {
+        const q = `SELECT COUNT(*) AS n FROM inbound WHERE participant_id = ? AND processed_at IS NULL AND id IN (${inboundIds.map(() => '?').join(',')})`
+        if ((db.prepare(q).get(pid, ...inboundIds) as { n: number }).n !== new Set(inboundIds).size) return false
       }
+      if (e.begin && db.prepare('SELECT 1 FROM turns WHERE participant_id = ? LIMIT 1').get(pid)) return false
+      if (e.stopAt !== undefined) this.state.setStopAt(pid, e.stopAt)
       const dek = participants.dataKey(pid)
       if (e.deferred) {
         const day = budget.day(e.now)
@@ -225,7 +261,7 @@ export class Engine {
           for (const o of e.outbound) this.outbox.enqueue(pid, o, e.now, dek)
           this.state.setBackTomorrowDay(pid, day)
         }
-        return
+        return true
       }
       const ids = new Map<number, number>()
       e.turns.forEach((t, i) => ids.set(-(i + 1), transcript.append(pid, t.role, t.text, t.section, e.now)))
@@ -233,7 +269,6 @@ export class Engine {
       if (e.fields && Object.keys(e.fields).length) participants.setFields(pid, e.fields)
       if (e.dealt) participants.setDealt(pid, e.dealt)
       if (e.spendUsd) budget.record(pid, e.spendUsd, e.now)
-      if (e.stopAt !== undefined) this.state.setStopAt(pid, e.stopAt)
       if (e.pendingStrike !== undefined) {
         this.state.setStrike(pid, e.pendingStrike && e.pendingStrike.map((s) => ({ ...s, turnId: s.turnId < 0 ? ids.get(s.turnId)! : s.turnId })))
       }
@@ -242,6 +277,7 @@ export class Engine {
       const mark = db.prepare('UPDATE inbound SET processed_at = ?, sealed = zeroblob(0) WHERE id = ? AND participant_id = ?')
       for (const id of inboundIds) mark.run(e.now, id, pid)
       for (const o of e.outbound) this.outbox.enqueue(pid, o, e.now, dek)
+      return true
     })()
   }
 }
@@ -251,14 +287,17 @@ function provisional(turns: NewTurn[], now: number): Turn[] {
   return turns.map((t, i) => ({ id: -(i + 1), ...t, at: now }))
 }
 
-/** Spans that quote a participant turn verbatim, deduplicated; anything else is dropped. */
+/**
+ * Spans that quote a participant turn verbatim, at least 3 graphemes long and not a fragment of the
+ * marker, deduplicated; anything else is dropped.
+ */
 function validSpans(raw: unknown, history: Turn[]): Span[] {
   if (!Array.isArray(raw)) return []
   const byId = new Map(history.filter((t) => t.role === 'participant').map((t) => [t.id, t.text]))
   const seen = new Set<string>()
   const out: Span[] = []
   for (const s of raw as { turnId?: unknown; quote?: unknown }[]) {
-    if (!s || typeof s.turnId !== 'number' || typeof s.quote !== 'string' || !s.quote.trim() || s.quote === '[struck]') continue
+    if (!s || typeof s.turnId !== 'number' || typeof s.quote !== 'string' || graphemes(s.quote.trim()) < 3 || STRUCK.includes(s.quote)) continue
     const t = byId.get(s.turnId)
     const k = JSON.stringify([s.turnId, s.quote])
     if (t === undefined || !t.includes(s.quote) || seen.has(k)) continue

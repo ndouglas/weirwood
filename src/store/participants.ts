@@ -187,7 +187,11 @@ export class Participants {
    * Must not be called inside a transaction (VACUUM cannot run in one).
    */
   discard(id: string): void {
-    this.db.prepare('DELETE FROM participants WHERE id = ?').run(id)
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM participants WHERE id = ?').run(id)
+      // Engine state (src/engine/state.ts) lives in meta, which has no foreign key to cascade.
+      this.db.prepare("DELETE FROM meta WHERE key LIKE 'engine:%:' || ?").run(id)
+    })()
     this.db.exec('VACUUM')
     const r = this.db.pragma('wal_checkpoint(TRUNCATE)') as { busy: number }[]
     if (r[0]?.busy) throw new Error('wal checkpoint busy after discard')

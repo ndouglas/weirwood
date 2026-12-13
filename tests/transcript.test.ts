@@ -135,6 +135,32 @@ describe('Transcript', () => {
     expect(t.all(pid).map((x) => x.text)).toEqual(['[struck] here', 'and [struck] there'])
   })
 
+  it('(R16) strikes an accepted quote in interviewer echoes and other participant turns, never system turns', () => {
+    const { t, pid, participants } = setup()
+    const other = participants.create('did:plc:other2', 'convo-o2', 1).id
+    const a = t.append(pid, 'participant', 'my boss Alice is a fraud', 'warmup', 10)
+    t.append(pid, 'interviewer', 'Why do you think Alice is a fraud?', 'warmup', 11)
+    t.append(pid, 'system', 'note mentioning Alice', 'warmup', 12)
+    t.append(pid, 'participant', 'Alice again', 'warmup', 13)
+    const o = t.append(other, 'interviewer', 'Alice elsewhere', 'warmup', 14)
+    expect(t.redact(pid, [{ turnId: a, quote: 'Alice' }])).toEqual({ applied: 1, rejected: 0, scrubbed: true })
+    expect(t.all(pid).map((x) => x.text)).toEqual([
+      'my boss [struck] is a fraud',
+      'Why do you think [struck] is a fraud?',
+      'note mentioning Alice',
+      '[struck] again',
+    ])
+    expect(t.all(other).find((x) => x.id === o)!.text).toBe('Alice elsewhere')
+  })
+
+  it('(R16) rejects a quote found only in an interviewer turn', () => {
+    const { t, pid } = setup()
+    const p = t.append(pid, 'participant', 'hello there', 'warmup', 10)
+    const i = t.append(pid, 'interviewer', 'secret echo', 'warmup', 11)
+    expect(t.redact(pid, [{ turnId: p, quote: 'secret' }, { turnId: i, quote: 'secret' }])).toEqual({ applied: 0, rejected: 2, scrubbed: true })
+    expect(t.all(pid).map((x) => x.text)).toEqual(['hello there', 'secret echo'])
+  })
+
   it('counts duplicate spans once', () => {
     const { t, pid } = setup()
     const id = t.append(pid, 'participant', 'one two', 'warmup', 10)

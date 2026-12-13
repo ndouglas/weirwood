@@ -39,14 +39,15 @@ export class Transcript {
   }
 
   /**
-   * Strike spans from participant turns. Every span is matched against the ORIGINAL turn text;
-   * the union of all matched ranges (every occurrence, overlapping or adjacent ranges merged)
-   * is replaced by one "[struck]" each, so the result does not depend on span order.
-   * Identical {turnId, quote} pairs count once. A span is rejected if its turn is missing, is
-   * someone else's, is not a participant turn, or the quote is empty, equals the marker, or is
-   * not in the original text. Afterwards VACUUM and truncate the WAL (retried) so no copy of the
-   * old sealed row survives; `scrubbed` is false if the checkpoint stayed busy.
-   * Must not be called inside a transaction.
+   * Strike spans (R16). Each span is validated against the ORIGINAL text of a participant turn: it is
+   * rejected if its turn is missing, is someone else's, is not a participant turn, or the quote is
+   * empty, equals the marker, or is not in that text. Each accepted quote is then struck wherever it
+   * appears verbatim in any of this participant's participant or interviewer turns (system turns are
+   * untouched). Per turn, the union of all matched ranges in the original text (overlapping or
+   * adjacent ranges merged) is replaced by one "[struck]" each, so the result does not depend on span
+   * order. Identical {turnId, quote} pairs count once. Afterwards VACUUM and truncate the WAL
+   * (retried) so no copy of the old sealed rows survives; `scrubbed` is false if the checkpoint
+   * stayed busy. Must not be called inside a transaction.
    */
   redact(pid: string, spans: { turnId: number; quote: string }[]): { applied: number; rejected: number; scrubbed: boolean } {
     if (this.db.inTransaction) throw new Error('redact must not run inside a transaction')
@@ -56,33 +57,30 @@ export class Transcript {
     const unique = new Map<string, { turnId: number; quote: string }>()
     for (const s of spans) unique.set(JSON.stringify([s.turnId, s.quote]), s)
 
-    const texts = new Map<number, string | null>()
-    const ranges = new Map<number, [number, number][]>()
-    const original = (turnId: number): string | null => {
-      if (!texts.has(turnId)) {
-        const r = this.db.prepare('SELECT sealed FROM turns WHERE id = ? AND participant_id = ? AND role = ?').get(turnId, pid, 'participant') as
-          | { sealed: Buffer }
-          | undefined
-        texts.set(turnId, r ? this.keys.open(dek, r.sealed, `${pid}:${turnId}`) : null)
-      }
-      return texts.get(turnId)!
-    }
+    const rows = this.db
+      .prepare("SELECT id, role, sealed FROM turns WHERE participant_id = ? AND role IN ('participant', 'interviewer') ORDER BY id")
+      .all(pid) as { id: number; role: Role; sealed: Buffer }[]
+    const texts = new Map(rows.map((r) => [r.id, { role: r.role, text: this.keys.open(dek, r.sealed, `${pid}:${r.id}`) }]))
+    const quotes = new Set<string>()
     for (const { turnId, quote } of unique.values()) {
-      const text = original(turnId)
-      if (text === null || quote === '' || quote === STRUCK || !text.includes(quote)) {
+      const t = texts.get(turnId)
+      if (!t || t.role !== 'participant' || quote === '' || quote === STRUCK || !t.text.includes(quote)) {
         rejected++
         continue
       }
-      const list = ranges.get(turnId) ?? []
-      for (let at = text.indexOf(quote); at !== -1; at = text.indexOf(quote, at + 1)) list.push([at, at + quote.length])
-      ranges.set(turnId, list)
+      quotes.add(quote)
       applied++
     }
 
     if (applied === 0) return { applied, rejected, scrubbed: true }
 
     this.db.transaction(() => {
-      for (const [turnId, list] of ranges) {
+      for (const [turnId, { text }] of texts) {
+        const list: [number, number][] = []
+        for (const quote of quotes) {
+          for (let at = text.indexOf(quote); at !== -1; at = text.indexOf(quote, at + 1)) list.push([at, at + quote.length])
+        }
+        if (list.length === 0) continue
         list.sort((a, b) => a[0] - b[0])
         const merged: [number, number][] = []
         for (const r of list) {
@@ -90,7 +88,6 @@ export class Transcript {
           if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1])
           else merged.push([r[0], r[1]])
         }
-        const text = texts.get(turnId)!
         let out = ''
         let pos = 0
         for (const [a, b] of merged) {

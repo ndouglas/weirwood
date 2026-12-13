@@ -34,8 +34,8 @@ export class Outbox {
     return rows.map((r) => ({ id: r.id, item: JSON.parse(this.keys.open(dek, r.sealed, `${pid}:outbox:${r.id}`)) as Outbound }))
   }
 
-  /** Drop rows already sent (they may quote words about to be struck). Caller VACUUMs. */
-  deleteSent(pid: string): void {
-    this.db.prepare('DELETE FROM outbox WHERE participant_id = ? AND sent_at IS NOT NULL').run(pid)
+  /** Drop every row for the participant, sent or not (they may quote words about to be struck). Caller VACUUMs. */
+  deleteAll(pid: string): void {
+    this.db.prepare('DELETE FROM outbox WHERE participant_id = ?').run(pid)
   }
 }

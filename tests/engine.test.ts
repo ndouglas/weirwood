@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { Budget } from '../src/budget.js'
-import { Engine, type Effects } from '../src/engine.js'
+import { Engine, STRIKE_MAX_CALLS, type Effects } from '../src/engine.js'
 import { excerpt, graphemes, splitForDm } from '../src/engine/text.js'
 import { COPY } from '../src/guide/copy.js'
 import { CARDS } from '../src/guide/deck.js'
@@ -134,7 +134,8 @@ describe('Engine: sections', () => {
       script: () => ({ reply: 'r', sidecar: { sectionDone: true, captured: {}, section: 'done', next: 'awaiting_consent' } }),
     })
     await s.begin()
-    for (let i = 0; i < 20; i++) {
+    // 6 turns reach strike; stay under STRIKE_MAX_CALLS there (that cap is a code-owned exit).
+    for (let i = 0; i < 6 + STRIKE_MAX_CALLS - 1; i++) {
       await s.say(`message ${i}`)
       expect(['awaiting_consent', 'done']).not.toContain(s.section())
     }
@@ -422,6 +423,171 @@ describe('Engine: strike', () => {
     await s.say('no') // clears the new pending set
     expect((await s.say('done')).outbound).toEqual([{ link: 'consent' }])
     expect(s.transcript.all(s.pid).some((t) => t.text.includes('Alice is a fraud'))).toBe(true)
+  })
+})
+
+describe('Engine: review fixes', () => {
+  /** In strike, with spans pending on "my boss Alice is a fraud". */
+  async function pendingStrike(extra: (req: TurnRequest) => { reply?: string; sidecar?: unknown } | null = () => null) {
+    const s = setup({
+      script: (req) => {
+        const x = extra(req)
+        if (x) return x
+        if (req.section !== 'strike') return { reply: 'r', sidecar: { sectionDone: true, captured: {} } }
+        const target = req.history.find((t) => t.role === 'participant' && t.text.includes('Alice is a fraud'))
+        return { reply: 'This?', sidecar: { sectionDone: false, captured: {}, strikeSpans: target ? [{ turnId: target.id, quote: 'Alice is a fraud' }] : [] } }
+      },
+    })
+    await s.begin()
+    await s.say('my boss Alice is a fraud')
+    s.participants.setSection(s.pid, 'open')
+    await s.say('that is all')
+    await s.say('cut the bit about my boss')
+    expect(s.db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'engine:strike:%'").get()).toEqual({ n: 1 })
+    return s
+  }
+  const hasAlice = (s: Awaited<ReturnType<typeof pendingStrike>>) => s.transcript.all(s.pid).some((t) => t.text.includes('Alice is a fraud'))
+
+  for (const yes of ['Yes.', 'yes please', 'y', '👍', 'OK!', 'Do it', 'yeah 👍', 'Sure', 'yes, cut it']) {
+    it(`accepts "${yes}" as confirming the cut`, async () => {
+      const s = await pendingStrike()
+      const e = await s.say(yes)
+      expect(e.outbound).toEqual([{ text: COPY.strikeDone }])
+      expect(hasAlice(s)).toBe(false)
+    })
+  }
+
+  for (const no of ['No.', 'nope', 'n', 'Not that']) {
+    it(`accepts "${no}" as declining the cut`, async () => {
+      const s = await pendingStrike()
+      expect((await s.say(no)).outbound).toEqual([{ text: COPY.strikeAgain }])
+      expect(hasAlice(s)).toBe(true)
+    })
+  }
+
+  for (const other of ['done', 'nothing', 'hmm, what?']) {
+    it(`re-sends the confirmation on "${other}" with spans pending, keeping them`, async () => {
+      const s = await pendingStrike()
+      const n = s.model.requests.length
+      const e = await s.say(other)
+      expect(s.model.requests).toHaveLength(n)
+      expect(s.section()).toBe('strike')
+      expect(texts(e).join('\n')).toContain('Alice is a fraud')
+      expect(texts(e).at(-1)).toContain(COPY.strikeConfirm)
+      await s.say('yes')
+      expect(hasAlice(s)).toBe(false)
+    })
+  }
+
+  it('strikes interviewer echoes too (R16)', async () => {
+    const s = await pendingStrike((req) =>
+      req.section === 'warmup' && req.history.some((t) => t.text.includes('Alice'))
+        ? { reply: 'So Alice is a fraud, you say?', sidecar: { sectionDone: true, captured: {} } }
+        : null,
+    )
+    expect(s.transcript.all(s.pid).some((t) => t.role === 'interviewer' && t.text.includes('Alice is a fraud'))).toBe(true)
+    await s.say('yes')
+    expect(s.transcript.all(s.pid).some((t) => t.text.includes('Alice is a fraud'))).toBe(false)
+  })
+
+  it('handle("yes") twice then one apply is idempotent', async () => {
+    const s = await pendingStrike()
+    const id = s.inbound(T0)
+    await s.engine.handle(s.pid, 'yes', T0) // crash before apply
+    const e = await s.engine.handle(s.pid, 'yes', T0)
+    expect(s.engine.apply(s.pid, e, [id])).toBe(true)
+    s.checkR15()
+    const all = s.transcript.all(s.pid)
+    expect(all.filter((t) => t.text === COPY.strikeDone)).toHaveLength(1)
+    expect(hasAlice(s)).toBe(false)
+  })
+
+  it('on "yes" drops every queued or sent outbox row (they carried the excerpts)', async () => {
+    const s = await pendingStrike()
+    expect(s.outbox.unsent(s.pid).some((r) => 'text' in r.item && r.item.text.includes('Alice'))).toBe(true)
+    await s.say('yes')
+    expect(s.outbox.unsent(s.pid).map((r) => r.item)).toEqual([{ text: COPY.strikeDone }])
+    expect(s.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()).toEqual({ n: 1 })
+  })
+
+  it('rejects quotes under 3 graphemes and fragments of the marker', async () => {
+    const s = setup({
+      script: (req) => {
+        if (req.section !== 'strike') return { reply: 'r', sidecar: { sectionDone: true, captured: {} } }
+        const t = req.history.find((x) => x.role === 'participant' && x.text.includes('Al'))!
+        return { reply: 'r', sidecar: { sectionDone: false, captured: {}, strikeSpans: [{ turnId: t.id, quote: 'Al' }, { turnId: t.id, quote: 'ruck' }] } }
+      },
+    })
+    await s.begin()
+    await s.say('Al [struck] me')
+    s.participants.setSection(s.pid, 'strike')
+    const e = await s.say('cut Al')
+    expect(e.outbound).toEqual([{ text: 'r' }])
+    expect(s.db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'engine:strike:%'").get()).toEqual({ n: 0 })
+  })
+
+  it(`caps strike-section model calls at STRIKE_MAX_CALLS, then moves to consent`, async () => {
+    const s = setup({ script: () => ({ reply: "can't find it", sidecar: { sectionDone: false, captured: {} } }) })
+    await s.begin()
+    s.participants.setSection(s.pid, 'strike')
+    for (let i = 0; i < STRIKE_MAX_CALLS; i++) await s.say(`cut thing ${i}`)
+    const n = s.model.requests.length
+    const e = await s.say('cut one more thing')
+    expect(s.model.requests).toHaveLength(n)
+    expect(e.outbound).toEqual([{ text: COPY.strikeLimit }, { link: 'consent' }])
+    expect(s.section()).toBe('awaiting_consent')
+  })
+
+  it('apply(discard) writes and clears nothing; Participants.discard clears engine meta', async () => {
+    const s = setup()
+    await s.begin()
+    await s.say('stop')
+    const id = s.inbound(T0)
+    const e = await s.engine.handle(s.pid, 'stop', T0 + MIN)
+    expect(e.discard).toBe(true)
+    const snapshot = () => ['meta', 'outbox', 'turns', 'inbound'].map((t) => s.db.prepare(`SELECT * FROM ${t}`).all())
+    const before = snapshot()
+    expect(s.engine.apply(s.pid, e, [id])).toBe(true)
+    expect(snapshot()).toEqual(before)
+    // A crash before Loop.discard: the retry still discards.
+    expect((await s.engine.handle(s.pid, 'stop', T0 + 2 * MIN)).discard).toBe(true)
+    s.participants.discard(s.pid)
+    expect(s.db.prepare('SELECT COUNT(*) AS n FROM meta').get()).toEqual({ n: 0 })
+  })
+
+  it('a second apply of the same effects is refused: no duplicate turns, no double spend', async () => {
+    const s = setup({ script: () => ({ reply: 'r', sidecar: { sectionDone: false, captured: {} } }) })
+    const b = (s.participants.setSection(s.pid, 'warmup'), await s.engine.begin(s.pid, T0))
+    expect(s.engine.apply(s.pid, b, [])).toBe(true)
+    expect(s.engine.apply(s.pid, b, [])).toBe(false)
+    const id = s.inbound(T0)
+    const e = await s.engine.handle(s.pid, 'hello', T0)
+    expect(s.engine.apply(s.pid, e, [id])).toBe(true)
+    const spent = s.participants.get(s.pid).spentUsd
+    const turns = s.transcript.all(s.pid).length
+    expect(s.engine.apply(s.pid, e, [id])).toBe(false)
+    expect(s.participants.get(s.pid).spentUsd).toBe(spent)
+    expect(s.transcript.all(s.pid)).toHaveLength(turns)
+    expect(s.outbox.unsent(s.pid)).toHaveLength(2)
+  })
+
+  it('matches commands with trailing punctuation', async () => {
+    const s = setup()
+    await s.begin()
+    expect((await s.say('Stop.')).outbound).toEqual([{ text: COPY.stopConfirm }])
+    expect((await s.say('stop!')).discard).toBe(true)
+    expect((await s.say('Pause...')).outbound).toEqual([{ text: COPY.pauseAck }])
+  })
+
+  it('stop, <deferred message>, stop does not discard', async () => {
+    const s = setup()
+    await s.begin()
+    await s.say('stop')
+    s.db.prepare('UPDATE ledger SET usd = 100').run()
+    expect((await s.say('hello')).deferred).toBe(true)
+    const e = await s.say('stop')
+    expect(e.discard).toBeFalsy()
+    expect(e.outbound).toEqual([{ text: COPY.stopConfirm }])
   })
 })
 

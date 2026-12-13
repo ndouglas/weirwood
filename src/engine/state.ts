@@ -9,7 +9,7 @@ const key = (kind: 'stop' | 'strike' | 'backtomorrow', pid: string) => `engine:$
 /**
  * Small per-participant engine state kept in `meta`: when "stop" was first sent, the strike spans
  * awaiting "yes" (sealed with the participant's key, never plaintext), and the local day the
- * backTomorrow note was last queued. Meta rows don't cascade: `clear` removes them on discard.
+ * backTomorrow note was last queued. Meta rows don't cascade: Participants.discard deletes `engine:%:<pid>`.
  */
 export class EngineState {
   constructor(
@@ -53,9 +53,5 @@ export class EngineState {
 
   setBackTomorrowDay(pid: string, day: string): void {
     this.set(key('backtomorrow', pid), day)
-  }
-
-  clear(pid: string): void {
-    for (const k of ['stop', 'strike', 'backtomorrow'] as const) this.set(key(k, pid), null)
   }
 }

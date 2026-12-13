@@ -173,7 +173,7 @@ describe('copy', () => {
     for (const k of [
       'edgyReminder', 'strikePrompt', 'backTomorrow', 'closed', 'gateRefused', 'agentNeedsOperator', 'wrapUp',
       'linkExpired', 'changeAfterPublish', 'approvalRequest', 'stopConfirm', 'stopDone', 'pauseAck', 'skipAck', 'skipNote',
-      'strikeShow', 'strikeConfirm', 'strikeDone', 'strikeAgain', 'noLinkNow', 'doneHelp',
+      'strikeShow', 'strikeConfirm', 'strikeDone', 'strikeAgain', 'noLinkNow', 'doneHelp', 'strikeLimit',
     ]) expect(typeof (COPY as Record<string, unknown>)[k]).toBe('string')
   })
 

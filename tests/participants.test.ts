@@ -50,11 +50,19 @@ describe('Participants', () => {
     db.prepare("INSERT INTO inbound (participant_id, message_id, sealed, received_at) VALUES (?, 'm1', x'00', 1)").run(a.id)
     db.prepare("INSERT INTO outbox (participant_id, sealed, created_at) VALUES (?, x'00', 1)").run(a.id)
     db.prepare("INSERT INTO derived (participant_id, sealed) VALUES (?, x'00')").run(a.id)
+    const b = p.create('did:plc:bystander', 'convo-b', 1000).id
+    for (const k of ['stop', 'strike', 'backtomorrow']) {
+      db.prepare('INSERT INTO meta (key, value) VALUES (?, ?), (?, ?)').run(`engine:${k}:${a.id}`, 'x', `engine:${k}:${b}`, 'x')
+    }
+    db.prepare("INSERT INTO meta (key, value) VALUES ('exported_at', '1')").run()
     p.discard(a.id)
+    expect((db.prepare('SELECT key FROM meta ORDER BY key').all() as { key: string }[]).map((r) => r.key)).toEqual([
+      `engine:backtomorrow:${b}`, `engine:stop:${b}`, `engine:strike:${b}`, 'exported_at',
+    ])
     expect(p.byDid(DID)).toBeNull()
     expect((db.prepare('SELECT COUNT(*) AS n FROM turns WHERE participant_id = ?').get(a.id) as { n: number }).n).toBe(0)
     for (const t of ['tokens', 'inbound', 'outbox', 'derived']) {
-      expect((db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n).toBe(0)
+      expect((db.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE participant_id = ?`).get(a.id) as { n: number }).n).toBe(0)
     }
     expect(() => p.create(DID, CONVO, 3000)).not.toThrow()
   })

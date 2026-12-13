@@ -186,6 +186,19 @@ export class Participants {
   }
 
   /**
+   * Durable "discard me" marker (consent page's discard). Lives in meta under a `loop:*:<pid>` key, so
+   * `discard` clears it with everything else; the Loop's tick finishes any discard a crash interrupted.
+   */
+  markDiscardPending(id: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('loop:discard:' || ?, '1')").run(id)
+  }
+
+  pendingDiscards(): string[] {
+    const rows = this.db.prepare("SELECT key FROM meta WHERE key LIKE 'loop:discard:%'").all() as { key: string }[]
+    return rows.map((r) => r.key.slice('loop:discard:'.length))
+  }
+
+  /**
    * Delete the participant and everything dependent (ON DELETE CASCADE), then VACUUM and
    * checkpoint-truncate the WAL so no deleted page survives in the db or -wal file.
    * Must not be called inside a transaction (VACUUM cannot run in one).

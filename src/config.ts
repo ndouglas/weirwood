@@ -1,6 +1,8 @@
 export interface Config {
   dbPath: string
   port: number
+  /** Prometheus scrape port (/metrics, /healthz). Never routed by the ingress. */
+  metricsPort: number
   publicUrl: string
   botHandle: string
   botAppPassword: string
@@ -50,6 +52,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   return {
     dbPath: env.DB_PATH ?? './weirwood.sqlite',
     port: int(env, 'PORT', 3000),
+    metricsPort: int(env, 'METRICS_PORT', 9464),
     publicUrl: need(env, 'PUBLIC_URL').replace(/\/$/, ''),
     botHandle: need(env, 'BOT_HANDLE'),
     botAppPassword: need(env, 'BOT_APP_PASSWORD'),

@@ -6,7 +6,6 @@
 import type Database from 'better-sqlite3'
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
-import type { Budget } from '../budget.js'
 import { COPY } from '../guide/copy.js'
 import { AGENT_ANSWER, choicesFor, HUMAN_ANSWER, INTAKE_AGENT, INTAKE_HUMAN, PREFER_NOT, SECTION_ORDER, type IntakeQuestion } from '../guide/guide.js'
 import { log } from '../log.js'
@@ -23,8 +22,7 @@ export type WebDeps = {
   db: Database.Database
   participants: Participants
   tokens: Tokens
-  budget: Budget
-  metrics: Metrics
+  metrics: Pick<Metrics, 'consented'>
   /** R6: callbacks into the Loop, not the Loop itself. */
   kick: (pid: string) => Promise<void>
   notify: (pid: string, text: string) => void
@@ -123,6 +121,15 @@ export function validateIntake(qs: IntakeQuestion[], body: Body): Checked {
 const INTERVIEWING = new Set<Section>(SECTION_ORDER)
 const html = (c: Context, body: string, status: 200 | 400 | 404 | 409 | 410 = 200) => c.html(body, status)
 
+/** /metrics and /healthz only, for a separate port the ingress never routes (tier counts and activity are timing-sensitive). */
+export function buildMetricsApp(metrics: Metrics, clock: () => number = Date.now): Hono {
+  const app = new Hono()
+  app.get('/metrics', (c) => c.text(metrics.render(clock()), 200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }))
+  app.get('/healthz', (c) => c.text('ok'))
+  app.notFound((c) => c.text('Not found', 404))
+  return app
+}
+
 export function buildApp(deps: WebDeps): Hono {
   const app = new Hono()
   const now = () => (deps.clock ?? Date.now)()
@@ -157,7 +164,6 @@ export function buildApp(deps: WebDeps): Hono {
 
   app.get('/about', (c) => c.html(aboutPage(deps.deleteBy, deps.publishedAt)))
   app.get('/healthz', (c) => c.text('ok'))
-  app.get('/metrics', (c) => c.text(deps.metrics.render(deps.db, deps.budget, now()), 200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' }))
 
   // ---- intake ----
   const intakeOpen = (s: Section) => s === 'awaiting_intake'
@@ -174,9 +180,15 @@ export function buildApp(deps: WebDeps): Hono {
     if (!body) return html(c, invalidPage(), 400)
     const agent = body.is_agent === AGENT_ANSWER
     if (!agent && body.is_agent !== HUMAN_ANSWER) return html(c, invalidPage(), 400)
+    // They switched the is_agent answer on the form they were shown: the fields are the other form's.
+    // Show the form that matches their answer (token kept, nothing stored) instead of an error.
+    const fits = (qs: IntakeQuestion[]) => Object.keys(body).every((k) => qs.some((q) => q.id === k))
+    if (!fits(agent ? INTAKE_AGENT : INTAKE_HUMAN) && fits(agent ? INTAKE_HUMAN : INTAKE_AGENT)) return c.html(intakePage(agent))
     const checked = validateIntake(agent ? INTAKE_AGENT : INTAKE_HUMAN, body)
     if (!checked.ok) return html(c, checked.operator ? messagePage('Operator needed', COPY.agentNeedsOperator) : invalidPage(), 400)
-    // Consume the token and write in one transaction: a second POST finds no token.
+    // Consume the token and write in one transaction: a second POST finds no token. The section is
+    // re-checked after redeeming: sync better-sqlite3 means nothing can interleave inside this callback,
+    // so this only matters if a future change makes the handler async between peek and redeem.
     const ok = deps.db.transaction(() => {
       const pid = deps.tokens.redeem(c.req.param('t') ?? '', 'intake', now())
       if (pid !== r.pid || deps.participants.get(pid).section !== 'awaiting_intake') return false
@@ -214,7 +226,11 @@ export function buildApp(deps: WebDeps): Hono {
     const ok = deps.db.transaction(() => {
       const pid = deps.tokens.redeem(c.req.param('t') ?? '', 'consent', now())
       if (pid !== r.pid || !consentOpen(deps.participants.get(pid).section)) return false
-      if (t === 'discard') return true // deleted below, through the loop's one discard path
+      if (t === 'discard') {
+        // Durable: if the process dies before the fired discard runs, the Loop's next tick finishes it.
+        deps.participants.markDiscardPending(pid)
+        return true
+      }
       deps.participants.setTier(pid, t, credit === '1')
       deps.participants.setSection(pid, 'done')
       // Inside the transaction: if the goodbye can't be queued, the choice isn't recorded and the link still works.
@@ -229,6 +245,7 @@ export function buildApp(deps: WebDeps): Hono {
       return true
     })()
     if (!ok) return expired(c)
+    deps.metrics.consented(t)
     if (t === 'discard') {
       fire(() => deps.discard(r.pid))
       return c.html(discardedPage())

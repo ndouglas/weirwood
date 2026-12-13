@@ -7,6 +7,7 @@ import { Engine } from '../src/engine.js'
 import { COPY } from '../src/guide/copy.js'
 import { Loop, type LoopEngine } from '../src/loop.js'
 import { FakeModel, type TurnRequest } from '../src/model.js'
+import { Metrics } from '../src/metrics.js'
 import { Outbox } from '../src/store/outbox.js'
 import { Participants } from '../src/store/participants.js'
 import { Transcript } from '../src/store/transcript.js'
@@ -34,6 +35,7 @@ function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; 
   const model = new FakeModel(() => ({ reply: `reply ${++n}`, sidecar: { sectionDone: false, captured: {} }, usage }))
   const engine = new Engine({ db, participants, transcript, budget, model, keys, publishedAt: null })
   const links: { pid: string; kind: string }[] = []
+  const metrics = new Metrics(db, budget)
   const loop = new Loop({
     db,
     chat,
@@ -42,6 +44,7 @@ function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; 
     budget,
     keys,
     window: WINDOW,
+    metrics,
     copy: { aboutUrl: 'https://w.test/about', deleteBy: 'June 30, 2027' },
     linkFor: (pid, kind) => {
       links.push({ pid, kind })
@@ -60,7 +63,7 @@ function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; 
   /** Texts sent to a convo, in order. */
   const sentTo = (convoId: string) => chat.sent.filter((s) => s.convoId === convoId).map((s) => s.text)
   const count = (table: string) => (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n
-  return { db, keys, chat, participants, transcript, budget, outbox, model, engine, loop, links, message, sentTo, count }
+  return { db, keys, chat, participants, transcript, budget, outbox, model, engine, loop, links, metrics, message, sentTo, count }
 }
 
 /** First tick seeds the cursor (FakeChat drops anything queued before it). */
@@ -645,6 +648,43 @@ describe('Loop: outbox and discard', () => {
     expect(w.chat.left).toEqual([convo])
     expect(w.count('participants')).toBe(0)
     await w.loop.discard(pid) // already gone: a no-op
+  })
+
+  it('Loop.discard sends the stopDone farewell by default, or a custom one, before leaving', async () => {
+    const w = world()
+    await ready(w)
+    const a = await join(w, 1)
+    await w.loop.discard(a.pid)
+    expect(w.sentTo(a.convo).at(-1)).toBe(COPY.stopDone)
+    const b = await join(w, 2)
+    await w.loop.discard(b.pid, 'custom bye')
+    expect(w.sentTo(b.convo).at(-1)).toBe('custom bye')
+    expect(w.chat.left).toEqual([a.convo, b.convo])
+  })
+
+  it('a discard-pending marker (consent page, then a crash) is finished by the next tick', async () => {
+    const w = world()
+    await ready(w)
+    const { pid, convo } = await join(w, 1)
+    w.participants.markDiscardPending(pid)
+    await w.loop.tick(T0 + MIN)
+    expect(w.count('participants')).toBe(0)
+    expect(w.participants.pendingDiscards()).toEqual([])
+    expect(w.chat.left).toEqual([convo])
+  })
+
+  it('feeds the metrics sink: started, turns and discards', async () => {
+    const w = world()
+    await ready(w)
+    const { pid, convo, did } = await join(w, 1)
+    const line = (n: string) => w.metrics.render(T0).split('\n').find((l) => l.startsWith(n + ' '))
+    expect(line('participants_started_total')).toBe('participants_started_total 1')
+    expect(line('turns_total')).toBe('turns_total 0')
+    w.chat.queueEvents([w.message(convo, did, 'my answer')])
+    await w.loop.tick(T0 + MIN)
+    expect(line('turns_total')).toBe('turns_total 1')
+    await w.loop.discard(pid)
+    expect(line('discards_total')).toBe('discards_total 1')
   })
 })
 

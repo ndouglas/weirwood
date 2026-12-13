@@ -18,6 +18,8 @@ describe('loadConfig', () => {
     expect(c.publicUrl).toBe('https://weirwood.example.com')
     expect(c.timezone).toBe('America/New_York')
     expect(c.port).toBe(3000)
+    expect(c.metricsPort).toBe(9464)
+    expect(loadConfig({ ...base, METRICS_PORT: '9999' }).metricsPort).toBe(9999)
     expect(c.dbPath).toBe('./weirwood.sqlite')
     expect(c.publishedAt).toBeNull()
     expect(c.windowOpens.toISOString()).toBe('2027-01-01T00:00:00.000Z')

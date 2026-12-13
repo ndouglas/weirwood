@@ -104,6 +104,8 @@ export class Loop {
   /** One poll plus processing. Ticks, kicks and discards run one at a time. */
   tick(now: number): Promise<void> {
     return this.serial(async () => {
+      // Finish discards the consent page recorded but a crash interrupted.
+      for (const pid of this.d.participants.pendingDiscards()) await this.discardNow(pid, COPY.stopDone)
       try {
         await this.poll(now)
       } catch (e) {
@@ -126,8 +128,8 @@ export class Loop {
   }
 
   /** The one discard entry point (R5): delete everything, send the farewell, then best-effort leave the DM thread. */
-  discard(pid: string): Promise<void> {
-    return this.serial(() => this.discardNow(pid, COPY.stopDone))
+  discard(pid: string, farewell: string = COPY.stopDone): Promise<void> {
+    return this.serial(() => this.discardNow(pid, farewell))
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {

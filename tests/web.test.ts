@@ -5,7 +5,7 @@ import { AGENT_ANSWER, HUMAN_ANSWER, INTAKE_AGENT, INTAKE_HUMAN, PREFER_NOT } fr
 import { Metrics } from '../src/metrics.js'
 import { Participants } from '../src/store/participants.js'
 import { Tokens } from '../src/tokens.js'
-import { buildApp } from '../src/web/server.js'
+import { buildApp, buildMetricsApp } from '../src/web/server.js'
 import { formatDate } from '../src/web/pages.js'
 import { tempDb, testKeyring } from './helpers.js'
 
@@ -17,10 +17,10 @@ function setup(opts: { publishedAt?: Date | null } = {}) {
   const participants = new Participants(db, testKeyring())
   const tokens = new Tokens(db)
   const budget = new Budget(db, { timezone: 'America/New_York' })
-  const metrics = new Metrics()
+  const metrics = new Metrics(db, budget)
   const calls = { kick: [] as string[], notify: [] as { pid: string; text: string }[], discard: [] as string[] }
   const app = buildApp({
-    db, participants, tokens, budget, metrics,
+    db, participants, tokens, metrics,
     kick: async (pid) => void calls.kick.push(pid),
     notify: (pid, text) => void calls.notify.push({ pid, text }),
     discard: async (pid) => {
@@ -65,7 +65,7 @@ describe('headers', () => {
     const s = setup()
     const pid = s.make()
     const t = s.tokens.issue(pid, 'intake', NOW)
-    for (const path of [`/intake/${t}`, '/intake/garbage', '/about', '/metrics', '/healthz', '/nope']) {
+    for (const path of [`/intake/${t}`, '/intake/garbage', '/about', '/healthz', '/nope']) {
       const r = await s.app.request(path)
       expect(r.headers.get('cache-control'), path).toBe('no-store')
       expect(r.headers.get('referrer-policy'), path).toBe('no-referrer')
@@ -92,6 +92,11 @@ describe('routes', () => {
     expect(text).toContain(formatDate(DELETE_BY))
     for (const v of Object.values(TIER_SUMMARY)) expect(text).toContain(v)
     expect(text).toContain('18+')
+  })
+
+  it('the participant-facing app does not serve /metrics', async () => {
+    const s = setup()
+    expect((await s.app.request('/metrics')).status).toBe(404)
   })
 
   it('healthz is ok', async () => {
@@ -145,6 +150,21 @@ describe('intake', () => {
     expect((await s.post(`/intake/${t}`, humanForm())).status).toBe(200)
   })
 
+  it('a switched is_agent answer shows the matching form (200, token kept, nothing stored)', async () => {
+    const s = setup()
+    const pid = s.make()
+    const t = s.tokens.issue(pid, 'intake', NOW)
+    const r1 = await s.post(`/intake/${t}`, humanForm({ is_agent: AGENT_ANSWER }))
+    expect(r1.status).toBe(200)
+    expect(await r1.text()).toContain("operator's Bluesky handle")
+    const r2 = await s.post(`/intake/${t}`, agentForm({ is_agent: HUMAN_ANSWER }))
+    expect(r2.status).toBe(200)
+    expect(await r2.text()).toContain('>Age<')
+    expect(s.participants.intake(pid)).toBeNull()
+    expect(s.tokens.peek(t, 'intake', NOW)).toBe(pid)
+    expect((await s.post(`/intake/${t}`, humanForm())).status).toBe(200)
+  })
+
   it('rejects unknown ids and unknown option values', async () => {
     const s = setup()
     const pid = s.make()
@@ -185,7 +205,7 @@ describe('intake', () => {
     const out: string[] = []
     const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((c: string) => (out.push(String(c)), true)) as never)
     try {
-      const app = buildApp({ db: s.db, participants: s.participants, tokens: s.tokens, budget: s.budget, metrics: s.metrics,
+      const app = buildApp({ db: s.db, participants: s.participants, tokens: s.tokens, metrics: s.metrics,
         kick: () => Promise.reject(new Error('SECRET')), notify: () => {}, discard: async () => {}, deleteBy: DELETE_BY, publishedAt: null, clock: () => NOW })
       const r = await app.request(`/intake/${t}`, { method: 'POST', body: new URLSearchParams(humanForm() as Record<string, string>) })
       expect(r.status).toBe(200)
@@ -267,6 +287,18 @@ describe('consent', () => {
     expect((await after.post(`/consent/${t2}`, { tier: 'quotes' })).status).toBe(410)
   })
 
+  it('a consent-page discard leaves a durable marker, cleared when the discard completes', async () => {
+    const s = setup()
+    const pid = s.make('did:plc:a', 'awaiting_consent')
+    const t = s.tokens.issue(pid, 'consent', NOW)
+    const app = buildApp({ db: s.db, participants: s.participants, tokens: s.tokens, metrics: s.metrics,
+      kick: async () => {}, notify: () => {}, discard: async () => {}, deleteBy: DELETE_BY, publishedAt: null, clock: () => NOW })
+    await app.request(`/consent/${t}`, { method: 'POST', body: new URLSearchParams({ tier: 'discard' }) })
+    expect(s.participants.pendingDiscards()).toEqual([pid]) // the fired discard never ran
+    s.participants.discard(pid)
+    expect(s.participants.pendingDiscards()).toEqual([])
+  })
+
   it('discard goes through deps.discard, not participants.discard, and sends no goodbye', async () => {
     const s = setup()
     const pid = s.make('did:plc:a', 'awaiting_consent')
@@ -300,17 +332,18 @@ describe('consent', () => {
 })
 
 describe('metrics', () => {
-  it('emits only the known names and numbers', async () => {
+  it('buildMetricsApp serves only the known names and numbers, plus healthz', async () => {
     const s = setup()
     const pid = s.make('did:plc:a', 'awaiting_consent')
     s.make('did:plc:b', 'warmup')
-    s.participants.setSection(pid, 'done')
-    s.participants.setTier(pid, 'quotes', false)
     s.budget.record(pid, 1.5, NOW)
     s.metrics.turn()
     s.metrics.started()
     s.metrics.discarded()
-    const text = await (await s.app.request('/metrics')).text()
+    const t = s.tokens.issue(pid, 'consent', NOW)
+    await s.post(`/consent/${t}`, { tier: 'quotes' })
+    const m = buildMetricsApp(s.metrics, () => NOW)
+    const text = await (await m.request('/metrics')).text()
     const lines = text.trim().split('\n')
     for (const l of lines) expect(l, l).toMatch(/^[a-z_]+(\{tier="[a-z]+"\})? [0-9.]+$/)
     const names = new Set(lines.map((l) => l.replace(/\{.*\}/, '').split(' ')[0]))
@@ -321,5 +354,27 @@ describe('metrics', () => {
     expect(lines).toContain('active_interviews 1')
     expect(lines).toContain('spend_usd_total 1.5000')
     expect(text).not.toContain(pid)
+    expect(await (await m.request('/healthz')).text()).toBe('ok')
+    for (const p of ['/', '/about', '/intake/x', '/admin']) expect((await m.request(p)).status).toBe(404)
+  })
+
+  it('consent counts are monotonic: a later stop or change does not lower them; discard counts as tier discard', async () => {
+    const s = setup()
+    const m = buildMetricsApp(s.metrics, () => NOW)
+    const scrape = async () => (await (await m.request('/metrics')).text()).trim().split('\n')
+    const a = s.make('did:plc:a', 'awaiting_consent')
+    await s.post(`/consent/${s.tokens.issue(a, 'consent', NOW)}`, { tier: 'numbers' })
+    const b = s.make('did:plc:b', 'awaiting_consent')
+    await s.post(`/consent/${s.tokens.issue(b, 'consent', NOW)}`, { tier: 'discard' })
+    s.participants.discard(a) // a later "stop"
+    const lines = await scrape()
+    expect(lines).toContain('participants_consented_total{tier="numbers"} 1')
+    expect(lines).toContain('participants_consented_total{tier="discard"} 1')
+    // a failed (second) POST doesn't count
+    const c = s.make('did:plc:c', 'awaiting_consent')
+    const t = s.tokens.issue(c, 'consent', NOW)
+    await s.post(`/consent/${t}`, { tier: 'numbers' })
+    await s.post(`/consent/${t}`, { tier: 'numbers' })
+    expect(await scrape()).toContain('participants_consented_total{tier="numbers"} 2')
   })
 })

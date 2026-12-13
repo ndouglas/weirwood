@@ -1,6 +1,6 @@
-// Prometheus text exposition. Counters that cannot be derived from the database (turns, starts,
-// discards: discarding deletes the rows) are in memory and reset on restart, as Prometheus expects.
-// Consent counts and every gauge are read from the database at scrape time. The only label is the
+// Prometheus text exposition. All counters (turns, starts, consents, discards) are in memory and reset
+// on restart, as Prometheus expects; discarding deletes rows, so the DB can't give monotonic counts.
+// Gauges are read from the database at scrape time. The only label is the
 // tier. Nothing here can carry a participant id, handle or text.
 //
 // Wiring: Loop and its arrivals take an optional `metrics` sink and call turn(), started() and
@@ -16,6 +16,12 @@ export const TIERS: Tier[] = ['discard', 'numbers', 'paraphrase', 'quotes', 'tra
 export type MetricsSink = { turn(): void; started(): void; discarded(): void }
 
 export class Metrics implements MetricsSink {
+  constructor(
+    private readonly db: Database.Database,
+    private readonly budget: Budget,
+  ) {}
+
+  private readonly consents = new Map<Tier, number>()
   private turns = 0
   private starts = 0
   private discards = 0
@@ -30,16 +36,18 @@ export class Metrics implements MetricsSink {
     this.discards++
   }
 
-  render(db: Database.Database, budget: Budget, now: number): string {
-    const slots = new Slots(db)
-    const spend = budget.status(now)
-    const byTier = new Map(
-      (db.prepare('SELECT tier, COUNT(*) AS n FROM participants WHERE tier IS NOT NULL GROUP BY tier').all() as { tier: Tier; n: number }[]).map((r) => [r.tier, r.n]),
-    )
+  /** A consent click was recorded (including "discard"). Monotonic: later stops and changes don't lower it. */
+  consented(tier: Tier): void {
+    this.consents.set(tier, (this.consents.get(tier) ?? 0) + 1)
+  }
+
+  render(now: number): string {
+    const slots = new Slots(this.db)
+    const spend = this.budget.status(now)
     const lines = [
       `turns_total ${this.turns}`,
       `participants_started_total ${this.starts}`,
-      ...TIERS.map((t) => `participants_consented_total{tier="${t}"} ${byTier.get(t) ?? 0}`),
+      ...TIERS.map((t) => `participants_consented_total{tier="${t}"} ${this.consents.get(t) ?? 0}`),
       `discards_total ${this.discards}`,
       `active_interviews ${slots.active(now)}`,
       `queued_interviews ${slots.queued().length}`,

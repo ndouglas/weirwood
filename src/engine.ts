@@ -52,6 +52,8 @@ export type Effects = {
   begin?: boolean
   /** A strike was confirmed and redacted in handle(): the loop clears anything derived from past messages. */
   struck?: boolean
+  /** Not participant activity (a stop handled while held): keep last_active_at, which is their place in line. */
+  noTouch?: boolean
 }
 
 export type EngineDeps = {
@@ -316,7 +318,7 @@ export class Engine {
       if (e.pendingStrike !== undefined) {
         this.state.setStrike(pid, e.pendingStrike && e.pendingStrike.map((s) => ({ ...s, turnId: s.turnId < 0 ? ids.get(s.turnId)! : s.turnId })))
       }
-      participants.touch(pid, e.now)
+      if (!e.noTouch) participants.touch(pid, e.now)
       // The transcript now holds the canonical copy; empty the inbound copy so redaction can reach every copy.
       const mark = db.prepare('UPDATE inbound SET processed_at = ?, sealed = zeroblob(0) WHERE id = ? AND participant_id = ?')
       for (const id of inboundIds) mark.run(e.now, id, pid)

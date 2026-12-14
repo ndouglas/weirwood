@@ -456,16 +456,14 @@ export class Loop {
       // "stop" is honoured whatever holds the rest (the welcome promises "say stop any time"): only
       // the stop messages go to the engine, one at a time (stopConfirm, then stop → discard). The
       // engine's stop flow makes no model call and never begins or promotes anyone.
-      let rest = all.length
       for (const m of all) {
         if (normalize(m.text) !== 'stop') continue
-        const r = await this.run(pid, now, () => this.d.engine.handle(pid, m.text, now), [m.id])
+        const r = await this.run(pid, now, async () => ({ ...(await this.d.engine.handle(pid, m.text, now)), noTouch: true }), [m.id])
         if (r === 'discarded') return
         if (r !== 'applied') break
-        rest--
       }
       this.inbound.release(pid)
-      if (hold === 'requeue' && rest > 0) this.enqueueInLine(pid, now) // back after giving up the slot, and it's busy
+      if (hold === 'requeue') this.enqueueInLine(pid, now) // back after giving up the slot, and it's busy
       return
     }
     const afterGrace = now >= this.d.window.graceEnds.getTime()

@@ -862,6 +862,42 @@ describe('Loop: final review fixes', () => {
     expect(w.model.requests.length).toBe(calls)
   })
 
+  it('(N1) a queued participant\'s unconfirmed "stop" keeps their place in line', async () => {
+    const w = world()
+    await ready(w)
+    const x = await fill(w)
+    const y = await join(w, 22)
+    const before = w.participants.get(x.pid).lastActiveAt
+    expect(before).toBeLessThanOrEqual(w.participants.get(y.pid).lastActiveAt)
+    w.chat.queueEvents([w.message(x.convo, x.did, 'stop')])
+    await w.loop.tick(T0 + HOUR)
+    expect(w.sentTo(x.convo).at(-1)).toBe(COPY.stopConfirm)
+    expect(w.participants.get(x.pid).queued).toBe(true)
+    expect(w.participants.get(x.pid).lastActiveAt).toBe(before)
+  })
+
+  it('(N1) an idle participant back to full slots who says "stop" is re-queued, not let past the cap', async () => {
+    const w = world()
+    await ready(w)
+    const ps = []
+    for (let i = 1; i <= 20; i++) ps.push(await join(w, i))
+    const x = await join(w, 21) // queued; promoted when p1 goes idle
+    const later = T0 + 48 * HOUR
+    for (const p of ps.slice(1)) w.participants.touch(p.pid, later - HOUR)
+    await w.loop.tick(later)
+    expect(w.participants.get(x.pid).queued).toBe(false)
+    const p1 = ps[0]!
+    const calls = w.model.requests.length
+    w.chat.queueEvents([w.message(p1.convo, p1.did, 'stop')])
+    await w.loop.tick(later + MIN)
+    expect(w.sentTo(p1.convo).slice(-2)).toEqual([COPY.stopConfirm, COPY.queued(1)])
+    expect(w.participants.get(p1.pid).queued).toBe(true)
+    w.chat.queueEvents([w.message(p1.convo, p1.did, 'never mind, carry on')])
+    await w.loop.tick(later + 20 * MIN)
+    expect(w.model.requests.length).toBe(calls)
+    expect(w.participants.get(p1.pid).queued).toBe(true)
+  })
+
   it('(I1) a rate-limited participant can still stop', async () => {
     const w = world()
     await ready(w)

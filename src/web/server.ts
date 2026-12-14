@@ -112,7 +112,7 @@ export function validateIntake(qs: IntakeQuestion[], body: Body): Checked {
       case 'multi': {
         const vs = Array.isArray(v) ? v : [v]
         if (new Set(vs).size !== vs.length || vs.some((x) => !allowed.includes(x))) return bad
-        if (vs.includes(PREFER_NOT) && vs.length > 1) return bad
+        if (vs.length > 1 && vs.some((x) => x === PREFER_NOT || q.exclusive?.includes(x))) return bad
         answers[q.id] = vs
         break
       }

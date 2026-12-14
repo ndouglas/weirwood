@@ -1,5 +1,5 @@
 // End to end: the real modules, wired by main.ts, with fake chat and models on a file database.
-// A canary is planted in every participant message, every model reply, the intake free text, the DID
+// A canary is planted in every participant message, every model reply, the DID
 // and the convo id. It must never reach stdout or stderr, and never rest unencrypted in the database
 // file or its -wal/-shm, even when the model throws a 400 quoting it and a chat send fails quoting it.
 
@@ -96,8 +96,7 @@ function form(fields: Record<string, string | string[]>): URLSearchParams {
 function humanIntake(): Record<string, string | string[]> {
   const f: Record<string, string | string[]> = {}
   for (const q of INTAKE_HUMAN) {
-    if (q.kind === 'text') f[q.id] = `my job is ${C}-intake`
-    else if (q.kind === 'scale') f[q.id] = String(q.min ?? 1)
+    if (q.kind === 'scale') f[q.id] = String(q.min ?? 1)
     else if (q.kind === 'multi') f[q.id] = [q.options![0]!]
     else f[q.id] = q.options![0]!
   }

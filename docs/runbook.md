@@ -103,8 +103,9 @@ The model's behavior and every word participants see come from these. Read each 
   (`changeAfterPublish`, `approvalRequest`, `stopConfirm`, `stopDone`, `pauseAck`, `skipAck`).
 - `src/guide/deck.ts`: the `CARDS` deck.
 - Intake questions (`INTAKE_HUMAN` and `INTAKE_AGENT` in `src/guide/guide.ts`, shown by `src/web/pages.ts`):
-  - the kids question is single-choice;
-  - "None of these" can be selected together with other options in the multi-select questions;
+  - the forms have no free-text questions (every answer is a fixed option);
+  - the kids and identity questions are multi-select; their exclusive options (the two "None…" kids answers,
+    "None of these") and "Prefer not to say" can't be combined with anything else (the server rejects it);
   - `is_agent` and `operator_consent` are required (the form does not submit without them).
 
 Changes to any of these need a new image (push to `main`, wait for Flux) before the dry run.

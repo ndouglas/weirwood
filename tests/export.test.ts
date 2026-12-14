@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EMPTY_DERIVED } from '../src/analysis/sealed.js'
 import { runExport, suppressColumn, suppressTable, type Bundle, type Cell } from '../src/analysis/export.js'
-import { AGENT_ANSWER, HUMAN_ANSWER, INTAKE_HUMAN, PREFER_NOT } from '../src/guide/guide.js'
+import { AGENT_ANSWER, HUMAN_ANSWER, INTAKE_AGENT, INTAKE_HUMAN, PREFER_NOT } from '../src/guide/guide.js'
 import { HttpError, type FetchJson } from '../src/http.js'
 import { DerivedStore, type Derived } from '../src/store/derived.js'
 import { Participants } from '../src/store/participants.js'
@@ -34,8 +34,7 @@ const humanIntake = (over: IntakeAnswers = {}): IntakeAnswers => {
   const a: IntakeAnswers = { is_agent: HUMAN_ANSWER }
   for (const q of INTAKE_HUMAN) {
     if (q.id === 'is_agent') continue
-    if (q.kind === 'text') a[q.id] = `free text ${CANARY}`
-    else if (q.kind === 'scale') a[q.id] = q.min ?? 1
+    if (q.kind === 'scale') a[q.id] = q.min ?? 1
     else if (q.kind === 'multi') a[q.id] = [q.options![0]!]
     else a[q.id] = q.options![0]!
   }
@@ -57,7 +56,7 @@ function setup(dbIn?: ReturnType<typeof tempDb>) {
     const p = participants.create(did, convo, 1)
     participants.setIntake(
       p.id,
-      o.intake ?? (o.agent ? { is_agent: AGENT_ANSWER, model: `m ${CANARY}`, operator_handle: 'op.example.com', wonder_yikes_baseline: 3, simcluster_centrality: PREFER_NOT } : humanIntake()),
+      o.intake ?? (o.agent ? { is_agent: AGENT_ANSWER, model: 'Claude', wonder_yikes_baseline: 3, simcluster_centrality: PREFER_NOT } : humanIntake()),
       !!o.agent,
     )
     participants.setFields(p.id, o.fields ?? { pDoom: 0.2, wrongAbout: 'doom', cardRatings: { c01: 3 } })
@@ -150,18 +149,20 @@ describe('runExport: consent filtering', () => {
     expect(stats.uncoded).toBe(1)
   })
 
-  it('leaves out free-text intake answers (they are raw words) and operator handles', async () => {
+  it('leaves out non-band intake questions, and any free text (there is none on the forms)', async () => {
     const s = setup()
     s.add({ tier: 'numbers' })
     s.add({ tier: 'numbers', agent: true })
     const { bundle, raw } = await s.exp()
     expect(raw).not.toContain(CANARY)
-    expect(raw).not.toContain('op.example.com')
-    for (const k of ['explains', 'is_agent', 'operator_consent', 'model', 'harness', 'operator_handle']) {
+    for (const k of ['explains', 'is_agent', 'operator_consent', 'harness', 'operator_handle']) {
       expect(bundle.crosstabs.human).not.toHaveProperty(k)
       expect(bundle.crosstabs.agent).not.toHaveProperty(k)
     }
-    expect(Object.keys(bundle.crosstabs.agent).sort()).toEqual(['simcluster_centrality', 'wonder_yikes_baseline'])
+    expect(Object.keys(bundle.crosstabs.human)).not.toContain('model')
+    expect(Object.keys(bundle.crosstabs.agent).sort()).toEqual(['model', 'simcluster_centrality', 'wonder_yikes_baseline'])
+    expect(bundle.crosstabs.agent.model!.wrongAbout!.Claude!.doom).toBe('<5')
+    expect(Object.keys(bundle.crosstabs.agent.model!.wrongAbout!)).toEqual([...INTAKE_AGENT.find((q) => q.id === 'model')!.options!, PREFER_NOT])
     expect(bundle.crosstabs.agent.simcluster_centrality!.wrongAbout![PREFER_NOT]!.doom).toBe('<5')
   })
 

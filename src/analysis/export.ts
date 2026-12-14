@@ -12,8 +12,9 @@
 //   crosstabs       the only place intake appears: every intake band × captured field and
 //                   × wonderYikes, humans and agents apart, with primary and secondary suppression
 //                   (R22a, see crosstab()).
-// Raw words appear only where the participant approved them. Free-text intake answers ("explains",
-// an agent's model, harness and operator handle) are raw words nobody approved, so they never leave.
+// Raw words appear only where the participant approved them. The intake forms have no free-text questions
+// (every answer is a fixed option), so no intake raw words exist; a 'text' question, if one is ever added,
+// is excluded from the bands below and never leaves.
 // No DID, participant id, convo id or timestamp finer than a date is written; each row gets a fresh
 // random `rid` per export, and every list is shuffled so order says nothing about enrolment.
 

@@ -11,7 +11,7 @@ export const CARDS: Card[] = [
   'A misaligned AI deserves legal standing, not a shutdown.',
   'p(zoo) would be fine, actually.',
   'Humanity being succeeded by AI would be okay.',
-  "A proof no human understands isn't mathematics.",
+  'AI agents on Bluesky should be treated as full members of the community.',
   'The labs are arms dealers, and the safety talk is PR.',
   'Tricking models in evals is unethical.',
   'Doom talk is a religion.',

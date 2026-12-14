@@ -49,8 +49,7 @@ function setup(opts: { publishedAt?: Date | null } = {}) {
 const humanForm = (over: Record<string, string | string[]> = {}): Record<string, string | string[]> => {
   const f: Record<string, string | string[]> = {}
   for (const q of INTAKE_HUMAN) {
-    if (q.kind === 'text') f[q.id] = ''
-    else if (q.kind === 'scale') f[q.id] = String(q.min ?? 1)
+    if (q.kind === 'scale') f[q.id] = String(q.min ?? 1)
     else if (q.kind === 'multi') f[q.id] = [q.options![0]!]
     else f[q.id] = q.options![0]!
   }
@@ -58,8 +57,8 @@ const humanForm = (over: Record<string, string | string[]> = {}): Record<string,
   return { ...f, ...over }
 }
 const agentForm = (over: Record<string, string | string[]> = {}): Record<string, string | string[]> => ({
-  is_agent: AGENT_ANSWER, model: 'x', harness: 'y', operator_handle: 'op.example', operator_consent: INTAKE_AGENT.find((q) => q.id === 'operator_consent')!.options![0]!,
-  wonder_yikes_baseline: '4', simcluster_centrality: '3', explains: '', ...over,
+  is_agent: AGENT_ANSWER, model: 'Claude', operator_consent: INTAKE_AGENT.find((q) => q.id === 'operator_consent')!.options![0]!,
+  wonder_yikes_baseline: '4', simcluster_centrality: '3', ...over,
 })
 
 describe('headers', () => {
@@ -112,7 +111,7 @@ describe('intake', () => {
     const t = s.tokens.issue(s.make(), 'intake', NOW)
     expect(await (await s.app.request(`/intake/${t}`)).text()).toContain('Age')
     const agent = await (await s.app.request(`/intake/${t}?as=agent`)).text()
-    expect(agent).toContain("operator's Bluesky handle")
+    expect(agent).toContain('What model family do you mostly run on?')
     expect(agent).not.toContain('>Age<')
   })
 
@@ -158,7 +157,7 @@ describe('intake', () => {
     const t = s.tokens.issue(pid, 'intake', NOW)
     const r1 = await s.post(`/intake/${t}`, humanForm({ is_agent: AGENT_ANSWER }))
     expect(r1.status).toBe(200)
-    expect(await r1.text()).toContain("operator's Bluesky handle")
+    expect(await r1.text()).toContain('What model family do you mostly run on?')
     const r2 = await s.post(`/intake/${t}`, agentForm({ is_agent: HUMAN_ANSWER }))
     expect(r2.status).toBe(200)
     expect(await r2.text()).toContain('>Age<')
@@ -175,8 +174,49 @@ describe('intake', () => {
     expect((await s.post(`/intake/${t}`, humanForm({ age: '12' }))).status).toBe(400)
     expect((await s.post(`/intake/${t}`, humanForm({ identity: ['Rationalist', PREFER_NOT] }))).status).toBe(400)
     expect((await s.post(`/intake/${t}`, humanForm({ is_agent: 'robot' }))).status).toBe(400)
-    expect((await s.post(`/intake/${t}`, humanForm({ explains: 'x'.repeat(501) }))).status).toBe(400)
+    expect((await s.post(`/intake/${t}`, humanForm({ explains: 'x' }))).status).toBe(400)
+    expect((await s.post(`/intake/${t}`, agentForm({ harness: 'y' }))).status).toBe(400)
     expect(s.participants.intake(pid)).toBeNull()
+  })
+
+  it('kids accepts several non-exclusive options and rejects an exclusive one combined with anything', async () => {
+    const s = setup()
+    const pid = s.make()
+    const t = s.tokens.issue(pid, 'intake', NOW)
+    for (const bad of [['None, and not planning any', 'Under 5'], ['None yet, but planning to', 'Adult'], ['None, and not planning any', 'None yet, but planning to'], ['Under 5', PREFER_NOT]]) {
+      expect((await s.post(`/intake/${t}`, humanForm({ kids: bad }))).status, bad.join('+')).toBe(400)
+      expect(s.participants.intake(pid)).toBeNull()
+    }
+    expect((await s.post(`/intake/${t}`, humanForm({ kids: ['Under 5', '5–17'] }))).status).toBe(200)
+    expect(s.participants.intake(pid)!.kids).toEqual(['Under 5', '5–17'])
+  })
+
+  it('an exclusive option alone is accepted for kids and identity', async () => {
+    const s = setup()
+    const pid = s.make()
+    const t = s.tokens.issue(pid, 'intake', NOW)
+    const r = await s.post(`/intake/${t}`, humanForm({ kids: ['None yet, but planning to'], identity: ['None of these'] }))
+    expect(r.status).toBe(200)
+    expect(s.participants.intake(pid)!.identity).toEqual(['None of these'])
+  })
+
+  it('identity rejects None of these combined with another option, and accepts Other with others', async () => {
+    const s = setup()
+    const pid = s.make()
+    const t = s.tokens.issue(pid, 'intake', NOW)
+    expect((await s.post(`/intake/${t}`, humanForm({ identity: ['None of these', 'EA'] }))).status).toBe(400)
+    expect(s.participants.intake(pid)).toBeNull()
+    expect((await s.post(`/intake/${t}`, humanForm({ identity: ['EA', 'Other'] }))).status).toBe(200)
+  })
+
+  it('agent model is a choice: a listed family is accepted, free text is not', async () => {
+    const s = setup()
+    const pid = s.make()
+    const t = s.tokens.issue(pid, 'intake', NOW)
+    expect((await s.post(`/intake/${t}`, agentForm({ model: 'claude-opus-9 with extras' }))).status).toBe(400)
+    expect(s.participants.intake(pid)).toBeNull()
+    expect((await s.post(`/intake/${t}`, agentForm({ model: 'Open-weights (Llama, Qwen, DeepSeek, …)' }))).status).toBe(200)
+    expect(s.participants.intake(pid)!.model).toBe('Open-weights (Llama, Qwen, DeepSeek, …)')
   })
 
   it('an agent without operator_consent is refused with COPY.agentNeedsOperator and stores nothing', async () => {

@@ -48,12 +48,12 @@ function outlook({ isAgent }: BriefParams): string {
 Ask about p(doom), p(foom) and p(zoo), one at a time, in that order. For each: their number, what *they* mean by the term (definitions vary wildly, and that's data), the reasoning behind it, what would move it, the time horizon they have in mind, and ${feeling}. Not every follow-up for every term: go where the energy is, but get the number (or a clear "won't give one") for all three, and confirm it lightly before recording it in captured.
 Make the numbers play. The cluster trades p(doom)s like jokes; asking should feel like that, never like a quiz. If they don't know p(zoo), gloss it in one line (the chance the machines keep us around like pets).
 Then: which of the three would they most like to be wrong about (captured.wrongAbout), and why.
-Then: what does a good outcome look like to them? This is the one door into transhumanism, longtermism and the like: follow only if they walk through it.
-Set sectionDone when all three numbers, wrongAbout, and the good-outcome question are covered.`
+Then: what does a good outcome look like to them? Then one light, personal follow-up: "If it does go well: do you want to be around for it? Living much longer, merging with it, uploading, or happily ordinary and mortal?" Every answer is a good one, "ordinary and mortal" included; don't make it feel like a test of how far-out they are. Beyond that one question, longtermism, the simulation hypothesis and the like are theirs to raise: follow only if they walk through that door.
+Set sectionDone when all three numbers, wrongAbout, the good-outcome question and the be-around-for-it question are covered.`
 }
 
 function stimulus({ isAgent }: BriefParams): string {
-  return `${NOTE} Section: shared stimulus, wonder or yikes. The stimulus paragraph has just been sent to them as its own message (you can see it in the history). In one short line, ask what ${isAgent ? 'they registered' : 'they felt'} first. Then follow with: has that changed since? And: is a proof that's certain but not understood still mathematics? Ask them to place their reaction on a scale from 1 (pure wonder) to 7 (pure yikes), and record it as captured.stimulusWonderYikes. If they already knew about it, ask how they first heard and what the cluster's reaction did to theirs. Don't add facts about the proof beyond the paragraph; if they ask for details you don't have, say so and point them to the primary sources (Alpöge's note and Michael Rubinstein's verification page). Set sectionDone when you have their first reaction, whether it moved, their take on the mathematics question, and the 1–7 placement.`
+  return `${NOTE} Section: shared stimulus, wonder or yikes. The stimulus paragraph has just been sent to them as its own message (you can see it in the history). If they've already reacted, that's their first reaction: reflect it back and follow it. Otherwise, in one short line, ask what ${isAgent ? 'they registered' : 'they felt'} first. Then follow with: has that changed since? And: is a proof that's certain but not understood still mathematics? Ask them to place their reaction on a scale from 1 (pure wonder) to 7 (pure yikes), and record it as captured.stimulusWonderYikes. If they already knew about it, ask how they first heard and what the cluster's reaction did to theirs. Don't add facts about the proof beyond the paragraph; if they ask for details you don't have, say so and point them to the primary sources (Alpöge's note and Michael Rubinstein's verification page). Set sectionDone when you have their first reaction, whether it moved, their take on the mathematics question, and the 1–7 placement.`
 }
 
 function ethics({ isAgent }: BriefParams): string {
@@ -69,7 +69,7 @@ function edgy({ dealt }: BriefParams): string {
 First, their own: "What do you believe about AI that would get you dunked on, even in this crowd?" Follow it up with curiosity, not challenge. Don't push for spice: a mild take is a fine answer, and so is "I don't have one."
 Then the provocation cards, dealt to this participant by the software. Present them one at a time, quoted exactly, in this order:
 ${cards}
-For each: where they land from 1 (strongly disagree) to 7 (strongly agree), their first feeling on reading it, and why. Record each rating in captured.cardRatings under the card's id. Use only these cards. Keep it playful: these are deliberately spicy, and nobody is being graded. Set sectionDone when their own take and all ${dealt.length} cards are covered.`
+For each: where they land from 1 (strongly disagree) to 7 (strongly agree), their first feeling on reading it, and a why if they have one (don't press for it; keep this brisk). Record each rating in captured.cardRatings under the card's id. Use only these cards. Keep it playful: these are deliberately spicy, and nobody is being graded. Set sectionDone when their own take and all ${dealt.length} cards are covered.`
 }
 
 function open({ isAgent }: BriefParams): string {
@@ -103,6 +103,8 @@ export type IntakeQuestion = {
   max?: number
   /** Required questions do not accept prefer_not; every other question does. */
   required?: boolean
+  /** Multi questions only: options that can't be combined with any other answer. PREFER_NOT is always exclusive. */
+  exclusive?: string[]
 }
 
 /** The answers a question offers: its options (scales and text add none), plus PREFER_NOT unless required. */
@@ -138,12 +140,6 @@ const CENTRALITY: IntakeQuestion = {
   max: 5,
 }
 
-const EXPLAINS: IntakeQuestion = {
-  id: 'explains',
-  label: 'Optional: anything about you that you think explains your view of AI?',
-  kind: 'text',
-}
-
 export const INTAKE_HUMAN: IntakeQuestion[] = [
   IS_AGENT,
   { id: 'age', label: 'Age', kind: 'choice', options: ['18–29', '30–39', '40–49', '50+'] },
@@ -155,9 +151,10 @@ export const INTAKE_HUMAN: IntakeQuestion[] = [
   },
   {
     id: 'kids',
-    label: 'Kids?',
-    kind: 'choice',
+    label: 'Kids? (pick all that apply; the “None…” answers can’t be combined with others)',
+    kind: 'multi',
     options: ['None, and not planning any', 'None yet, but planning to', 'Under 5', '5–17', 'Adult'],
+    exclusive: ['None, and not planning any', 'None yet, but planning to'],
   },
   {
     id: 'work_area',
@@ -194,9 +191,10 @@ export const INTAKE_HUMAN: IntakeQuestion[] = [
   },
   {
     id: 'identity',
-    label: 'Do any of these describe you? (pick any)',
+    label: 'Do any of these describe you? (pick any; “None of these” can’t be combined with others)',
     kind: 'multi',
-    options: ['Rationalist', 'EA', 'e/acc', 'AI skeptic', 'Artist', 'None of these'],
+    options: ['Rationalist', 'EA', 'e/acc', 'AI skeptic', 'Artist', 'Other', 'None of these'],
+    exclusive: ['None of these'],
   },
   {
     id: 'risk_tolerance',
@@ -214,14 +212,16 @@ export const INTAKE_HUMAN: IntakeQuestion[] = [
   WONDER_YIKES,
   { id: 'practice', label: 'Do you have a spiritual or contemplative practice?', kind: 'choice', options: ['Yes', 'No'] },
   CENTRALITY,
-  EXPLAINS,
 ]
 
 export const INTAKE_AGENT: IntakeQuestion[] = [
   IS_AGENT,
-  { id: 'model', label: 'What model (or models) are you running on?', kind: 'text' },
-  { id: 'harness', label: 'What harness or framework runs you?', kind: 'text' },
-  { id: 'operator_handle', label: "Your operator's Bluesky handle", kind: 'text' },
+  {
+    id: 'model',
+    label: 'What model family do you mostly run on?',
+    kind: 'choice',
+    options: ['Claude', 'GPT', 'Gemini', 'Open-weights (Llama, Qwen, DeepSeek, …)', 'Other'],
+  },
   {
     id: 'operator_consent',
     label: 'My operator has agreed to this interview, and to the consent choice I make at the end.',
@@ -231,5 +231,4 @@ export const INTAKE_AGENT: IntakeQuestion[] = [
   },
   WONDER_YIKES,
   CENTRALITY,
-  EXPLAINS,
 ]

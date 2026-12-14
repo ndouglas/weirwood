@@ -54,18 +54,42 @@ describe('intake', () => {
     expect(ids(INTAKE_HUMAN)).toEqual([
       'is_agent', 'age', 'region', 'kids', 'work_area', 'work_exposure', 'lab', 'years_following', 'ai_hours',
       'builds', 'first_met_risk', 'identity', 'risk_tolerance', 'career_bet', 'wonder_yikes_baseline',
-      'practice', 'simcluster_centrality', 'explains',
+      'practice', 'simcluster_centrality',
     ])
     expect(INTAKE_HUMAN.find((q) => q.id === 'age')?.options).toEqual(['18–29', '30–39', '40–49', '50+'])
     expect(INTAKE_HUMAN.find((q) => q.id === 'identity')?.kind).toBe('multi')
     expect(INTAKE_HUMAN.find((q) => q.id === 'wonder_yikes_baseline')).toMatchObject({ kind: 'scale', min: 1, max: 7 })
   })
 
-  it('gives agents model, harness and operator questions, with operator consent required', () => {
+  it('gives agents a model-family choice and a required operator consent, and no harness or handle', () => {
     const agent = ids(INTAKE_AGENT)
-    for (const id of ['is_agent', 'model', 'harness', 'operator_handle', 'operator_consent']) expect(agent).toContain(id)
+    for (const id of ['is_agent', 'model', 'operator_consent']) expect(agent).toContain(id)
+    for (const id of ['harness', 'operator_handle', 'explains']) expect(agent).not.toContain(id)
+    expect(INTAKE_AGENT.find((q) => q.id === 'model')).toMatchObject({
+      kind: 'choice',
+      label: 'What model family do you mostly run on?',
+      options: ['Claude', 'GPT', 'Gemini', 'Open-weights (Llama, Qwen, DeepSeek, …)', 'Other'],
+    })
     for (const id of ['age', 'kids', 'risk_tolerance']) expect(agent).not.toContain(id)
     expect(INTAKE_AGENT.find((q) => q.id === 'operator_consent')?.required).toBe(true)
+  })
+
+  it('has no free-text questions on either form', () => {
+    for (const q of [...INTAKE_HUMAN, ...INTAKE_AGENT]) expect(q.kind, q.id).not.toBe('text')
+  })
+
+  it('makes kids and identity multi-select with exclusive options that are real options', () => {
+    const kids = INTAKE_HUMAN.find((q) => q.id === 'kids')!
+    expect(kids).toMatchObject({
+      kind: 'multi',
+      label: expect.stringContaining('Kids? (pick all that apply'),
+      options: ['None, and not planning any', 'None yet, but planning to', 'Under 5', '5–17', 'Adult'],
+      exclusive: ['None, and not planning any', 'None yet, but planning to'],
+    })
+    const identity = INTAKE_HUMAN.find((q) => q.id === 'identity')!
+    const o = identity.options!
+    expect(o.indexOf('Other')).toBe(o.indexOf('None of these') - 1)
+    expect(identity.exclusive).toEqual(['None of these'])
   })
 
   it('offers prefer_not on every question except the required ones', () => {

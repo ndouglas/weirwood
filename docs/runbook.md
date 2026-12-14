@@ -88,10 +88,12 @@ In `~/Projects/goldentooth/gitops`:
 The PVC is `local-path`, tied to one node. If that node or disk dies, the pod cannot start anywhere else.
 
 ```sh
+kubectl -n $NS annotate deploy/weirwood kustomize.toolkit.fluxcd.io/reconcile=disabled --overwrite   # Flux would scale it back up
 kubectl -n $NS scale deploy/weirwood --replicas=0
 kubectl -n $NS delete pvc weirwood-data            # the dead node's PV goes with it; Flux recreates the PVC
 flux reconcile kustomization apps --with-source    # or wait for Flux
 J=$(kubectl create -f deploy/jobs/restore-backup.yaml -o name); waitjob $J; kubectl -n $NS logs $J   # "restored weirwood-<time>.sqlite"
+kubectl -n $NS annotate deploy/weirwood kustomize.toolkit.fluxcd.io/reconcile-
 kubectl -n $NS scale deploy/weirwood --replicas=1
 ```
 
@@ -145,7 +147,7 @@ never hit the live API).
    with the spec's estimate. `spend_usd_total` includes analysis spend once `analyze` has run, so do not measure after it.
    If it is well above the estimate, the $300 / 20-slot plan needs revisiting before launch.
 6. After `GRACE_ENDS` passes, scale to 0 and run analysis (commands as in step 6 below):
-   `kubectl -n $NS scale deploy/weirwood --replicas=0`, wait for the pod to be gone, `J=$(runjob analyze); waitjob $J`,
+   annotate the Deployment `kustomize.toolkit.fluxcd.io/reconcile=disabled` (else Flux scales it back up), `kubectl -n $NS scale deploy/weirwood --replicas=0`, wait for the pod to be gone, `J=$(runjob analyze); waitjob $J`,
    `kubectl -n $NS logs $J`. **Analysis schema smoke test:** expect `analysis_done` for your row and an `analysis_run`
    summary with `failed: 0`. `analysis_failed` with `"code":400` is a schema rejection; stop and fix it before launch.
 7. Clean up participant zero without wiping the spend ledger: scale serve back up, DM the bot `stop` and confirm. (Do **not**
@@ -205,6 +207,8 @@ If either is not 0, or you are unsure the pass ran after the cutoff, force one: 
 
 ```sh
 # 1. Stop serve. Wait for the pod to be gone: only then is the database quiescent.
+# gitops pins replicas: 1, so first tell Flux to leave the Deployment alone or it scales serve back up.
+kubectl -n $NS annotate deploy/weirwood kustomize.toolkit.fluxcd.io/reconcile=disabled --overwrite
 kubectl -n $NS scale deploy/weirwood --replicas=0
 kubectl -n $NS wait --for=delete pod -l app=weirwood --timeout=120s
 ```
@@ -227,7 +231,8 @@ remaining participants stay uncoded (the export lists them as `uncoded`); do not
 past $300. `remaining` above 0 with `capped: false` is participants skipped or failed this run; they are retried at most 3 times.
 
 ```sh
-# 3. Serve back up (it drains the outbox that approve-round fills).
+# 3. Serve back up (it drains the outbox that approve-round fills), and hand the Deployment back to Flux.
+kubectl -n $NS annotate deploy/weirwood kustomize.toolkit.fluxcd.io/reconcile-
 kubectl -n $NS scale deploy/weirwood --replicas=1
 kubectl -n $NS rollout status deploy/weirwood
 
@@ -275,7 +280,9 @@ Later consent changes, discards and tier changes mark `reexport_needed` (the `re
 Do this by `DELETE_BY` (shown to every participant).
 
 ```sh
-# 1. Scale to 0 first; purge refuses while serve's heartbeat is fresh.
+# 1. Scale to 0 first; purge refuses while serve's heartbeat is fresh. Stop Flux scaling it back up (after the purge,
+#    remove apps/weirwood from gitops for good).
+kubectl -n $NS annotate deploy/weirwood kustomize.toolkit.fluxcd.io/reconcile=disabled --overwrite
 kubectl -n $NS scale deploy/weirwood --replicas=0
 kubectl -n $NS wait --for=delete pod -l app=weirwood --timeout=120s
 kubectl -n $NS delete job -l weirwood-job=export --ignore-not-found   # frees the PVC if the export Job is still idling

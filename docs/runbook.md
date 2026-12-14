@@ -163,7 +163,7 @@ never hit the live API).
    Leave `PUBLISHED_AT` empty.
 2. Push; check `kubectl -n weirwood get pods` is Ready and `https://<PUBLIC_URL>/about` loads with the right dates.
    `https://<PUBLIC_URL>/metrics` must be 404.
-3. Check alerts are loaded: the six `Weirwood*` rules are listed in Prometheus (Alerts page).
+3. Check alerts are loaded: the eight `Weirwood*` rules are listed in Prometheus (Alerts page).
 4. Post the announcement with the bot's handle. DMs before `WINDOW_OPENS` get `notOpenYet`.
 
 During the window, watch `active_interviews`, `queued_interviews`, `spend_usd_total` and `spend_usd_today`. New interviews

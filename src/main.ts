@@ -11,7 +11,7 @@
 // Never logs content; process-level crash handlers reduce errors to class and code.
 
 import { randomBytes } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { AddressInfo } from 'node:net'
 import { serve as listen, type ServerType } from '@hono/node-server'
@@ -31,6 +31,7 @@ import { runLifecycle } from './lifecycle.js'
 import { log } from './log.js'
 import { Loop } from './loop.js'
 import { Metrics } from './metrics.js'
+import { parseMaxActive } from './loop/slots.js'
 import { AnthropicModel, type InterviewModel } from './model.js'
 import { claimHeartbeat, clearHeartbeat, heartbeat, HEARTBEAT_MS, ServeRunning, serveIsLive } from './purge.js'
 import { DerivedStore } from './store/derived.js'
@@ -100,7 +101,16 @@ export function wire(config: Config, o: Overrides = {}, opts: { mustExist?: bool
   // (people already in an interview carry on). Checked on every arrival, so it needs no restart.
   const pauseFile = join(dirname(config.dbPath), 'PAUSE_NEW')
   const paused = () => existsSync(pauseFile)
-  const metrics = new Metrics(db, budget, paused)
+  // Hand-set slot count: a whole number in MAX_ACTIVE next to the database (else 20). Read on every check.
+  const maxActiveFile = join(dirname(config.dbPath), 'MAX_ACTIVE')
+  const maxActive = () => {
+    try {
+      return parseMaxActive(readFileSync(maxActiveFile, 'utf8'))
+    } catch {
+      return parseMaxActive(null)
+    }
+  }
+  const metrics = new Metrics(db, budget, paused, maxActive)
   const model = o.model ?? new AnthropicModel({ apiKey: config.anthropicApiKey })
   const engine = new Engine({ db, participants, transcript, budget, model, keys, publishedAt: config.publishedAt })
   const window = { opens: config.windowOpens, closes: config.windowCloses, graceEnds: config.graceEnds }
@@ -117,6 +127,7 @@ export function wire(config: Config, o: Overrides = {}, opts: { mustExist?: bool
     clock,
     metrics,
     paused,
+    maxActive,
   })
   const app = buildApp({
     db,

@@ -3,6 +3,17 @@ import { SECTION_ORDER } from '../guide/guide.js'
 
 /** Interviews running at once; the rest wait in line (§9). */
 export const MAX_ACTIVE = 20
+/** Bounds for a hand-set slot count (the MAX_ACTIVE file); anything outside them is ignored. */
+export const MAX_ACTIVE_LIMIT = 200
+
+/** The slot count in `text` (a file's contents), or MAX_ACTIVE if it isn't a whole number from 1 to MAX_ACTIVE_LIMIT. */
+export function parseMaxActive(text: string | null): number {
+  const t = (text ?? '').trim()
+  if (!/^\d+$/.test(t)) return MAX_ACTIVE
+  const n = Number(t)
+  return n >= 1 && n <= MAX_ACTIVE_LIMIT ? n : MAX_ACTIVE
+}
+
 /** A participant idle this long gives up their slot. */
 export const IDLE_MS = 48 * 60 * 60 * 1000
 

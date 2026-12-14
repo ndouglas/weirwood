@@ -170,6 +170,22 @@ During the window, watch `active_interviews`, `queued_interviews`, `spend_usd_to
 close on their own at 85% of the budget ($255); at $270 interviews make no more model calls (R23). Alerts fire at $150,
 $225, $270 total and $100 in a day, and when the DM loop stalls for over 10 minutes (`WeirwoodLoopStalled`).
 
+### More (or fewer) interviews at once
+
+Twenty run at once by default; the rest wait in line. If twenty are running smoothly (no `turn_failed`, no
+`chat_error` bursts), raise it without a restart:
+
+```sh
+kubectl -n $NS exec deploy/weirwood -c weirwood -- sh -c 'echo 30 > /data/MAX_ACTIVE'   # takes effect next tick
+kubectl -n $NS exec deploy/weirwood -c weirwood -- rm /data/MAX_ACTIVE                  # back to 20
+```
+
+`max_active` in `/metrics` shows what is in force. A value that isn't a whole number from 1 to 200 is ignored (20).
+Raising it promotes people from the line on the next tick; lowering it never evicts anyone, it only stops admitting
+until the count drops below it. The unknowns above 20 are the Anthropic rate limit and Bluesky's DM rate limit for one
+account: raise in steps and drop back if errors appear. `WeirwoodQueueing` (ntfy) fires when the line has stood for 10
+minutes, which is the cue to consider this.
+
 ### Emergency brake: pause new interviews
 
 If the wrong crowd arrives (a hostile quote-post, a flood of bad-faith DMs), stop new interviews without touching anyone
@@ -184,6 +200,7 @@ It takes effect on the next DM (no restart; the file lives on the volume, so it 
 a new sender gets `COPY.paused` ("paused for a little while, DM me again later"), nothing is stored, and the
 `refused_paused` event is logged; `intake_paused` in `/metrics` is 1. Anyone already in an interview, or already past
 intake and waiting in the queue, carries on. A refused sender who writes again after the pause lifts is welcomed.
+`WeirwoodPaused` (ntfy) reminds you if the pause is still on after 6 hours.
 
 Faster still, and needing no cluster access: from the bot account in the Bluesky app, block the worst accounts (or
 subscribe the bot to a behaviour-based block list; blocked accounts can't DM it at all), or set "Allow new messages

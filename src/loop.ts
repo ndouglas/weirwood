@@ -50,6 +50,8 @@ export type LoopDeps = {
   metrics?: MetricsSink
   /** True while new interviews are paused by hand (the PAUSE_NEW file): new senders are refused politely. */
   paused?: () => boolean
+  /** Interviews allowed at once right now (the MAX_ACTIVE file); default MAX_ACTIVE. Read on every check, so no restart. */
+  maxActive?: () => number
 }
 
 /** What the lifecycle may do, handed out only inside the Loop's serial chain (see Loop.exclusive). */
@@ -318,7 +320,7 @@ export class Loop {
   private mustWait(pid: string, queued: boolean, now: number): boolean {
     const line = this.slots.queued()
     const ahead = queued ? line.indexOf(pid) : line.length
-    return ahead > 0 || this.slots.active(now, pid) >= MAX_ACTIVE
+    return ahead > 0 || this.slots.active(now, pid) >= (this.d.maxActive?.() ?? MAX_ACTIVE)
   }
 
   /** The line, FIFO, then anyone past intake still waiting for a first turn. One failure doesn't stop the rest. */

@@ -6,6 +6,7 @@ import type { Keyring } from '../src/crypto.js'
 import { Engine } from '../src/engine.js'
 import { COPY } from '../src/guide/copy.js'
 import { Loop, TURNS_PER_HOUR, type LoopEngine } from '../src/loop.js'
+import { MAX_ACTIVE, parseMaxActive } from '../src/loop/slots.js'
 import { FakeModel, type TurnRequest } from '../src/model.js'
 import { Metrics } from '../src/metrics.js'
 import { Outbox } from '../src/store/outbox.js'
@@ -23,7 +24,7 @@ const OLD = { createdAt: new Date(T0 - 400 * DAY), postsCount: 100 }
 
 type World = ReturnType<typeof world>
 
-function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; wrap?: (e: Engine) => LoopEngine; paused?: () => boolean } = {}) {
+function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; wrap?: (e: Engine) => LoopEngine; paused?: () => boolean; maxActive?: () => number } = {}) {
   const db = opts.db ?? tempDb()
   const keys = opts.keys ?? testKeyring()
   const chat = opts.chat ?? new FakeChat()
@@ -46,6 +47,7 @@ function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; 
     window: WINDOW,
     metrics,
     paused: opts.paused,
+    maxActive: opts.maxActive,
     copy: { aboutUrl: 'https://w.test/about', deleteBy: 'June 30, 2027' },
     linkFor: (pid, kind) => {
       links.push({ pid, kind })
@@ -562,6 +564,15 @@ describe('Loop: turns (Review Focus 2)', () => {
   })
 })
 
+describe('parseMaxActive', () => {
+  it('takes a whole number from 1 to 200 and otherwise falls back to the default', () => {
+    expect(parseMaxActive('30\n')).toBe(30)
+    expect(parseMaxActive(' 1 ')).toBe(1)
+    expect(parseMaxActive('200')).toBe(200)
+    for (const bad of [null, '', '0', '201', '-5', '2.5', 'forty', '30 40']) expect(parseMaxActive(bad), String(bad)).toBe(MAX_ACTIVE)
+  })
+})
+
 describe('Loop: concurrency', () => {
   it('the 21st participant is queued with position 1 and promoted when an active one goes idle for 48 h', async () => {
     const w = world()
@@ -589,6 +600,27 @@ describe('Loop: concurrency', () => {
     // Promoted: begin's first turn is sent, then the held message is answered.
     expect(w.model.requests.length).toBe(calls20 + 2)
     expect(w.sentTo(x.convo).slice(-2)).toEqual([`reply ${calls20 + 1}`, `reply ${calls20 + 2}`])
+  })
+
+  it('raising the slot count by hand promotes the line on the next tick, with no restart', async () => {
+    let max = 2
+    const w = world({ maxActive: () => max })
+    await ready(w)
+    await join(w, 1)
+    await join(w, 2)
+    const a = await join(w, 3)
+    const b = await join(w, 4)
+    expect(w.participants.get(a.pid).queued).toBe(true)
+    expect(w.participants.get(b.pid).queued).toBe(true)
+    max = 3
+    await w.loop.tick(T0 + MIN)
+    expect(w.participants.get(a.pid).queued).toBe(false)
+    expect(w.participants.get(b.pid).queued).toBe(true)
+    // Lowering it never evicts anyone: the three keep going, nobody new is let in.
+    max = 1
+    await w.loop.tick(T0 + 2 * MIN)
+    expect(w.participants.get(a.pid).queued).toBe(false)
+    expect(w.participants.get(b.pid).queued).toBe(true)
   })
 
   it('a participant in warmup that was never kicked is still held to the cap (schedule/kick race)', async () => {

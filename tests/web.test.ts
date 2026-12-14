@@ -390,7 +390,7 @@ describe('metrics', () => {
     for (const l of lines) expect(l, l).toMatch(/^[a-z_]+(\{tier="[a-z]+"\})? [0-9.]+$/)
     const names = new Set(lines.map((l) => l.replace(/\{.*\}/, '').split(' ')[0]))
     expect(names).toEqual(new Set(['turns_total', 'participants_started_total', 'participants_consented_total', 'discards_total',
-      'active_interviews', 'queued_interviews', 'intake_paused', 'spend_usd_total', 'spend_usd_today', 'last_tick_success_timestamp_seconds', 'reexport_needed']))
+      'active_interviews', 'queued_interviews', 'intake_paused', 'max_active', 'spend_usd_total', 'spend_usd_today', 'last_tick_success_timestamp_seconds', 'reexport_needed']))
     expect(lines).toContain('participants_consented_total{tier="quotes"} 1')
     expect(lines).toContain('turns_total 1')
     expect(lines).toContain('active_interviews 1')
@@ -398,6 +398,7 @@ describe('metrics', () => {
     expect(lines).toContain('last_tick_success_timestamp_seconds 0')
     expect(lines).toContain('reexport_needed 0')
     expect(lines).toContain('intake_paused 0')
+    expect(lines).toContain('max_active 20')
     s.metrics.tickSucceeded(NOW)
     s.db.prepare("INSERT INTO meta (key, value) VALUES ('reexport_needed', '1')").run()
     const again = (await (await m.request('/metrics')).text()).trim().split('\n')

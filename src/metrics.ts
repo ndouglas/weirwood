@@ -8,7 +8,7 @@
 
 import type Database from 'better-sqlite3'
 import type { Budget } from './budget.js'
-import { Slots } from './loop/slots.js'
+import { Slots, MAX_ACTIVE } from './loop/slots.js'
 import type { Tier } from './types.js'
 
 export const TIERS: Tier[] = ['discard', 'numbers', 'paraphrase', 'quotes', 'transcript', 'idgaf']
@@ -20,6 +20,7 @@ export class Metrics implements MetricsSink {
     private readonly db: Database.Database,
     private readonly budget: Budget,
     private readonly paused: () => boolean = () => false,
+    private readonly maxActive: () => number = () => MAX_ACTIVE,
   ) {}
 
   private readonly consents = new Map<Tier, number>()
@@ -59,6 +60,8 @@ export class Metrics implements MetricsSink {
       `queued_interviews ${slots.queued().length}`,
       // 1 while new interviews are paused by hand (the PAUSE_NEW file next to the database).
       `intake_paused ${this.paused() ? 1 : 0}`,
+      // Interviews allowed at once (the MAX_ACTIVE file next to the database, else 20).
+      `max_active ${this.maxActive()}`,
       `spend_usd_total ${spend.totalUsd.toFixed(4)}`,
       `spend_usd_today ${spend.todayUsd.toFixed(4)}`,
       // 0 until the first good tick after a (re)start; the alert waits out a startup.

@@ -29,9 +29,9 @@ waitjob() {
 
 The cluster counters in `/metrics` (`turns_total`, `participants_started_total`, `discards_total`, consent counts) are
 in memory and reset to 0 whenever the pod restarts or is scaled. `spend_usd_total`, `spend_usd_today`,
-`active_interviews` and `queued_interviews` come from the database and survive restarts.
-```sh
-```
+`active_interviews`, `queued_interviews` and `reexport_needed` come from the database and survive restarts.
+`last_tick_success_timestamp_seconds` is when the DM loop last finished a tick with a good poll (0 until the first one
+after a start); the `WeirwoodLoopStalled` alert fires when it is more than 10 minutes old.
 
 ## 1. Accounts and keys
 
@@ -40,7 +40,10 @@ in memory and reset to 0 whenever the pod restarts or is scaled. `spend_usd_tota
 3. Set the bot's chat declaration so anyone can DM it: `chat.bsky.actor.declaration` record `self` with
    `allowIncoming: "all"` (the app's Settings, Privacy and Security, Allow new messages from: Everyone, does the same).
 4. Anthropic Console: create a **dedicated workspace** for this study and an API key in it. Set the workspace
-   spend limit to **$300** if the Console offers one. (The app also enforces $300 total / $100 per day itself.)
+   spend limit to **$300** if the Console offers one. The app keeps its own ledger: interviews make no more model calls
+   once total spend reaches **$270** (in-progress interviews go straight to strike and then consent), new interviews close
+   at $255, analysis stops at **$298** ($300 less a $2 reserve for one in-flight call), and every kind stops for the day at
+   $100. These are the app's limits, checked before each call, not a hard API limit: the workspace limit is the backstop.
 5. Generate the master key: `openssl rand -base64 32`. It must decode to exactly 32 bytes.
    Losing it makes every stored row unreadable; leaking it defeats the sealing.
 6. Put `BOT_APP_PASSWORD`, `ANTHROPIC_API_KEY` and `MASTER_KEY` into a SOPS secret (template:
@@ -61,14 +64,32 @@ In `~/Projects/goldentooth/gitops`:
 4. The PrometheusRule lives in the `monitoring` namespace and must keep the label
    `release: monitoring-kube-prometheus-stack`, or it is silently never loaded.
 5. CI: `.github/workflows/image.yml` pushes `ghcr.io/ndouglas/weirwood:<run>-<sha>` (amd64 and arm64) on every
-   push to `main`; the ImagePolicy rolls the Deployment forward. If the package is private, add
-   `ghcr-pull-secret` to the ImageRepository and the Deployment as newcombot does.
+   push to `main`; the ImagePolicy rolls the Deployment forward. GHCR packages start private, so the ImageRepository
+   (`flux-system`), the Deployment and every Job already reference a pull secret named `ghcr-pull-secret`. Create it in
+   both the `flux-system` and `weirwood` namespaces the way newcombot does (check: `kubectl -n weirwood get secret
+   ghcr-pull-secret` and `kubectl -n flux-system get secret ghcr-pull-secret`). If you make the package public instead,
+   the references are harmless.
 6. **Confirm no backup covers the namespace.** The point is that nothing outlives the purge.
    - the PVC is `local-path` and there is no backup CronJob in `deploy/`;
    - `grep -rn weirwood ~/Projects/goldentooth/gitops` shows no backup job, Velero Schedule or snapshot class that selects it;
    - `kubectl get schedules.velero.io,volumesnapshots,cronjobs -A` (ignore "no resource type" errors) shows nothing
-     that includes `weirwood`, and the SeaweedFS metadata backup does not touch it.
-7. After Flux reconciles: `kubectl -n weirwood get pods` shows the pod crash-looping on config until step 5 is done; that is expected.
+     that includes `weirwood`;
+   - **verify** the SeaweedFS metadata backup does not touch it: find what it backs up
+     (`kubectl get cronjobs -A | grep -i seaweed`, then `kubectl -n <ns> get cronjob <name> -o yaml | grep -n -i -E 'path|volume|pvc|weirwood'`)
+     and confirm no path or volume points at the `local-path` directory of the weirwood PVC
+     (`kubectl get pv $(kubectl -n weirwood get pvc -o jsonpath='{.items[0].spec.volumeName}') -o jsonpath='{.spec.hostPath.path}{.spec.local.path}'`).
+     Until you have checked, treat "no backup" as unverified.
+7. **Residue outside the app.** Two systems outside weirwood keep data it cannot delete:
+   - **Loki** keeps the pod's log lines, which carry `pidTag` (an 8-character participant tag) and `tier` values but never
+     content. Set the `weirwood` namespace's retention in Loki to end before `DELETE_BY` (or, if per-namespace retention
+     isn't available, note the global retention and make sure it expires by `DELETE_BY`; otherwise delete the stream by hand
+     at purge time).
+   - **Gateway access logs** may record request paths, and the paths carry the single-use tokens
+     (`/intake/<t>`, `/consent/<t>`, `/approve/<t>`). Check whether the `goldentooth` Gateway (namespace `gateway`) logs
+     paths (`kubectl -n gateway get gateway goldentooth -o yaml`, plus the controller's access-log config) and disable
+     access logging for this route or host if it does. Tokens are single-use and expire, but a logged token is still a
+     pointer to one participant's page until then.
+8. After Flux reconciles: `kubectl -n weirwood get pods` shows the pod crash-looping on config until step 5 is done; that is expected.
 
 ## 3. Content review (Nathan)
 
@@ -128,11 +149,12 @@ never hit the live API).
    Leave `PUBLISHED_AT` empty.
 2. Push; check `kubectl -n weirwood get pods` is Ready and `https://<PUBLIC_URL>/about` loads with the right dates.
    `https://<PUBLIC_URL>/metrics` must be 404.
-3. Check alerts are loaded: the four `Weirwood*` rules are listed in Prometheus (Alerts page).
+3. Check alerts are loaded: the six `Weirwood*` rules are listed in Prometheus (Alerts page).
 4. Post the announcement with the bot's handle. DMs before `WINDOW_OPENS` get `notOpenYet`.
 
 During the window, watch `active_interviews`, `queued_interviews`, `spend_usd_total` and `spend_usd_today`. New interviews
-close on their own at 85% of the budget. Alerts fire at $150, $225, $270 total and $100 in a day.
+close on their own at 85% of the budget ($255); at $270 interviews make no more model calls (R23). Alerts fire at $150,
+$225, $270 total and $100 in a day, and when the DM loop stalls for over 10 minutes (`WeirwoodLoopStalled`).
 
 ## 6. Close
 
@@ -166,8 +188,11 @@ waitjob $J
 kubectl -n $NS logs $J         # expect analysis_run with failed 0
 ```
 
-If `analysis_run` shows `capped: true` or `remaining` above 0, the daily cap stopped it: delete the Job
-(`kubectl -n $NS delete $J`) and run `analyze` again after 00:00 America/New_York. Failed participants are retried at most 3 times.
+If the Job failed with "analysis stopped at the spend cap" (and `analysis_run` shows `capped: true`), a cap stopped it before
+every participant was coded. If `spend_usd_today` is at $100, it was the daily cap: delete the Job (`kubectl -n $NS delete $J`)
+and run `analyze` again after 00:00 America/New_York. If `spend_usd_total` is at or above $298, it was the total cap: the
+remaining participants stay uncoded (the export lists them as `uncoded`); do not raise the cap without deciding to spend
+past $300. `remaining` above 0 with `capped: false` is participants skipped or failed this run; they are retried at most 3 times.
 
 ```sh
 # 3. Serve back up (it drains the outbox that approve-round fills).
@@ -193,10 +218,21 @@ kubectl -n $NS delete $J
 ```
 
 The bundle contains approved quotes and transcripts: keep it somewhere private, and remember it is a copy you must delete
-by hand in step 8. Later consent changes mark `reexport_needed`; export again if so.
+by hand in step 8.
+
+Later consent changes, discards and tier changes mark `reexport_needed` (the `reexport_flagged` log event, the
+`reexport_needed` gauge and the `WeirwoodReexportNeeded` alert). A tier change also clears that participant's derived
+(analysis) row. So if it is set:
+
+1. Re-run `analyze` (step 2; serve down) so the cleared row is coded again at the new tier, then `approve-round` (step 4;
+   serve up) if the new tier needs quote or transcript approval, and wait for the answer.
+2. Export again (step 6). The export clears `reexport_needed`.
 
 ## 7. Write and publish the report
 
+0. **Before publishing, check the export is current:** `curl -s localhost:9464/metrics | grep '^reexport_needed'` (with
+   the port-forward from section 6) must be `reexport_needed 0`, and the `WeirwoodReexportNeeded` alert must not be
+   firing. If it is 1, go back to section 6's re-export steps first.
 1. Write the report from the bundle. Crosstab cells under 5 are shown as `<5`; keep that rule, quote only what
    `quotes[]` and `transcripts[]` contain, and list credits only from `credits[]`.
 2. Publish it. Then set `PUBLISHED_AT` (ISO date) in `configmap.yaml` and push. From that moment a DM of `change` is

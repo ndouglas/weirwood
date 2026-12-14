@@ -1,0 +1,42 @@
+# Delete every backup (the purge step). Suspend the weirwood-backup CronJob first so no new one appears.
+# Create with: kubectl create -f deploy/jobs/purge-backups.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: weirwood-purge-backups-
+  namespace: weirwood
+  labels: { app: weirwood-job, weirwood-job: purge-backups }
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels: { app: weirwood-job, weirwood-job: purge-backups }
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: rclone
+          image: rclone/rclone:1.68
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              . /etc/backup/setup.sh
+              rclone purge seaweedfs:weirwood-backup --config /tmp/rclone.conf || true
+              LEFT=$(rclone lsf -R seaweedfs:weirwood-backup --config /tmp/rclone.conf 2>/dev/null | wc -l)
+              rm -f /tmp/rclone.conf
+              echo "backups_left=$LEFT"; test "$LEFT" -eq 0
+          env: [{ name: HOME, value: /tmp }]
+          envFrom: [{ secretRef: { name: weirwood-backup-credentials } }]
+          securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+          volumeMounts:
+            - { name: config, mountPath: /etc/backup, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: weirwood-backup-config, defaultMode: 0755 }

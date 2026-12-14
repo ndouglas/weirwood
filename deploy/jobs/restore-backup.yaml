@@ -1,0 +1,47 @@
+# Restore the newest backup into an EMPTY weirwood-data PVC (after losing the node or the disk). Serve must be scaled to 0.
+# It refuses if a database is already there. Create with: kubectl create -f deploy/jobs/restore-backup.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: weirwood-restore-backup-
+  namespace: weirwood
+  labels: { app: weirwood-job, weirwood-job: restore-backup }
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels: { app: weirwood-job, weirwood-job: restore-backup }
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: rclone
+          image: rclone/rclone:1.68
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              test ! -e /data/weirwood.sqlite || { echo "refusing: /data/weirwood.sqlite exists"; exit 1; }
+              . /etc/backup/setup.sh
+              LATEST=$(rclone lsf seaweedfs:weirwood-backup/db/ --config /tmp/rclone.conf | sort | tail -1)
+              test -n "$LATEST" || { echo "no backups found"; exit 1; }
+              rclone copyto "seaweedfs:weirwood-backup/db/$LATEST" /data/weirwood.sqlite --config /tmp/rclone.conf
+              rm -f /tmp/rclone.conf
+              echo "restored $LATEST"
+          env: [{ name: HOME, value: /tmp }]
+          envFrom: [{ secretRef: { name: weirwood-backup-credentials } }]
+          securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+          volumeMounts:
+            - { name: config, mountPath: /etc/backup, readOnly: true }
+            - { name: data, mountPath: /data }
+      volumes:
+        - name: config
+          configMap: { name: weirwood-backup-config, defaultMode: 0755 }
+        - name: data
+          persistentVolumeClaim: { claimName: weirwood-data }

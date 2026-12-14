@@ -55,7 +55,7 @@ after a start); the `WeirwoodLoopStalled` alert fires when it is more than 10 mi
 In `~/Projects/goldentooth/gitops`:
 
 1. Create `apps/weirwood/` containing `deploy/*.yaml` (namespace, pvc, configmap, deployment, service,
-   servicemonitor, httproute, prometheusrule, kustomization) plus the encrypted `secret.sops.yaml` (add it to
+   servicemonitor, httproute, prometheusrule, backup, kustomization) plus the encrypted `secret.sops.yaml` and `backup-secret.sops.yaml` (add them to
    the kustomization's `resources`) and `deploy/flux/image-automation.yaml`. Leave `deploy/jobs/` out.
 2. Copy `deploy/flux/weirwood.yaml` to `apps/weirwood.yaml` and add `weirwood.yaml` to `apps/kustomization.yaml`.
 3. Edit `configmap.yaml`: `PUBLIC_URL`, `BOT_HANDLE`, the dates (see step 5), `DELETE_BY`. Edit the route's
@@ -69,27 +69,38 @@ In `~/Projects/goldentooth/gitops`:
    both the `flux-system` and `weirwood` namespaces the way newcombot does (check: `kubectl -n weirwood get secret
    ghcr-pull-secret` and `kubectl -n flux-system get secret ghcr-pull-secret`). If you make the package public instead,
    the references are harmless.
-6. **Confirm no backup covers the namespace.** The point is that nothing outlives the purge.
-   - the PVC is `local-path` and there is no backup CronJob in `deploy/`;
-   - `grep -rn weirwood ~/Projects/goldentooth/gitops` shows no backup job, Velero Schedule or snapshot class that selects it;
-   - `kubectl get schedules.velero.io,volumesnapshots,cronjobs -A` (ignore "no resource type" errors) shows nothing
-     that includes `weirwood`;
-   - **verify** the SeaweedFS metadata backup does not touch it: find what it backs up
-     (`kubectl get cronjobs -A | grep -i seaweed`, then `kubectl -n <ns> get cronjob <name> -o yaml | grep -n -i -E 'path|volume|pvc|weirwood'`)
-     and confirm no path or volume points at the `local-path` directory of the weirwood PVC
-     (`kubectl get pv $(kubectl -n weirwood get pvc -o jsonpath='{.items[0].spec.volumeName}') -o jsonpath='{.spec.hostPath.path}{.spec.local.path}'`).
-     Until you have checked, treat "no backup" as unverified.
-7. **Residue outside the app.** Two systems outside weirwood keep data it cannot delete:
-   - **Loki** keeps the pod's log lines, which carry `pidTag` (an 8-character participant tag) and `tier` values but never
-     content. Set the `weirwood` namespace's retention in Loki to end before `DELETE_BY` (or, if per-namespace retention
-     isn't available, note the global retention and make sure it expires by `DELETE_BY`; otherwise delete the stream by hand
-     at purge time).
-   - **Gateway access logs** may record request paths, and the paths carry the single-use tokens
-     (`/intake/<t>`, `/consent/<t>`, `/approve/<t>`). Check whether the `goldentooth` Gateway (namespace `gateway`) logs
-     paths (`kubectl -n gateway get gateway goldentooth -o yaml`, plus the controller's access-log config) and disable
-     access logging for this route or host if it does. Tokens are single-use and expire, but a logged token is still a
-     pointer to one participant's page until then.
-8. After Flux reconciles: `kubectl -n weirwood get pods` shows the pod crash-looping on config until step 5 is done; that is expected.
+6. **Backups.** `deploy/backup.yaml` snapshots the database every 6 hours to the cluster's own SeaweedFS S3
+   (bucket `weirwood-backup`) and deletes each snapshot after 42 hours, so none is older than 2 days. Participants are
+   told exactly this (welcome, stop confirmation, /about): change the schedule or retention only together with that copy.
+   - The snapshots are the encrypted database: unreadable without `MASTER_KEY`, which lives only in the SOPS secret.
+   - Nothing leaves the cluster. SeaweedFS's nightly AWS backup (`infrastructure/seaweedfs/meta-backup-*`) copies only
+     filer metadata (file names, chunk locations), never contents. SeaweedFS stores each chunk on two volume servers,
+     which is what survives a dead Pi or disk.
+   - Credentials: Secret `weirwood-backup-credentials` (`SEAWEEDFS_ACCESS_KEY`, `SEAWEEDFS_SECRET_KEY`), SOPS-encrypted in
+     gitops, the same key pair as newcombot's backup.
+   - Check it after the first run: `kubectl -n weirwood logs job/<latest weirwood-backup job>` shows `backup_done … kept=N`.
+     The job fails on purpose until the database exists (before the first DM).
+   - Confirm nothing **else** backs up the namespace: no Velero Schedule, VolumeSnapshot or other CronJob selects it
+     (`kubectl get schedules.velero.io,volumesnapshots,cronjobs -A`, ignore "no resource type" errors).
+
+### Restore after losing the node or its disk
+
+The PVC is `local-path`, tied to one node. If that node or disk dies, the pod cannot start anywhere else.
+
+```sh
+kubectl -n $NS scale deploy/weirwood --replicas=0
+kubectl -n $NS delete pvc weirwood-data            # the dead node's PV goes with it; Flux recreates the PVC
+flux reconcile kustomization apps --with-source    # or wait for Flux
+J=$(kubectl create -f deploy/jobs/restore-backup.yaml -o name); waitjob $J; kubectl -n $NS logs $J   # "restored weirwood-<time>.sqlite"
+kubectl -n $NS scale deploy/weirwood --replicas=1
+```
+
+What a restore costs, worst case 6 hours of the study:
+- Messages since the snapshot are read again from Bluesky (the DM cursor is in the database), so some replies may repeat.
+- **Anyone who said "stop" after the snapshot is back in the database.** The bot already left their DM, so nothing more
+  happens to them, but their data now outlives their "stop". The pod's logs record each discard by `pidTag` only, and
+  logs from a dead node may be gone. If you cannot rule this out, tell the affected window honestly in the report
+  and keep the purge date; there is no tool to re-discard by tag.
 
 ## 3. Content review (Nathan)
 
@@ -267,6 +278,17 @@ J=$(runjob purge)              # repeat as above
 
 If purge says it could not log in or list DMs (`purge_aborted`), fix the credentials (is the app password still valid?)
 and retry; nothing was changed.
+
+Then delete the backups (purge does not touch them):
+
+```sh
+kubectl -n $NS patch cronjob weirwood-backup -p '{"spec":{"suspend":true}}'
+J=$(kubectl create -f deploy/jobs/purge-backups.yaml -o name); waitjob $J
+kubectl -n $NS logs $J         # expect backups_left=0
+```
+
+SeaweedFS reclaims deleted chunks from its volume files at its next vacuum, not immediately. Until then they are
+encrypted database pages, unreadable once `MASTER_KEY` is destroyed (step 4 below).
 
 Then remove what purge does not delete:
 

@@ -11,3 +11,4 @@ resources:
   - servicemonitor.yaml
   - httproute.yaml
   - prometheusrule.yaml
+  - backup.yaml

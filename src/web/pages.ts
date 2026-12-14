@@ -62,10 +62,10 @@ export function aboutPage(deleteBy: Date, publishedAt: Date | null): string {
 <ul>
 <li>Your messages go through Bluesky's DM servers, which are not end-to-end encrypted.</li>
 <li>They also go to Anthropic's API. Anthropic deletes API inputs and outputs within 30 days (up to 2 years if flagged for a usage-policy violation, or longer if the law requires), and by default does not train on them.</li>
-<li>On Nathan's server they are stored encrypted, each participant under their own key.</li>
+<li>On Nathan's server they are stored encrypted, each participant under their own key. The encrypted database is backed up every 6 hours to storage inside the same cluster, and each backup is deleted after 2 days.</li>
 </ul>
 <h2>Who reads what</h2>
-<p>Nobody, Nathan included, reads anything until you choose what may be used at the end. That rests on how the software is built and on Nathan's word. He runs the server, so it is not a cryptographic guarantee against him. Before you choose, you can have anything you said cut, and cuts apply whatever you choose. Say "stop" in the DM at any time to delete everything from the server.</p>
+<p>Nobody, Nathan included, reads anything until you choose what may be used at the end. That rests on how the software is built and on Nathan's word. He runs the server, so it is not a cryptographic guarantee against him. Before you choose, you can have anything you said cut, and cuts apply whatever you choose. Say "stop" in the DM at any time to delete everything from the server at once; it leaves the short-lived backups within 2 days.</p>
 <h2>What you choose at the end</h2>
 <p>You pick one, by clicking on a one-time page. Each choice includes the ones above it, except discard.</p>
 <ol style="list-style:none;padding:0">${tiers}</ol>

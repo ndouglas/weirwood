@@ -48,10 +48,9 @@ export const COPY = {
   welcome: (c: Pick<CopyContext, 'aboutUrl' | 'deleteBy'>): string =>
     `Hi! I'm Claude, interviewing for Nathan Douglas's (${NATHAN}) independent study of how the simcluster feels about AI: p(doom), consciousness, a strange new proof, spicy takes. Not affiliated with Anthropic. Adults only (18+).
 
-The plain version:
 - Your messages go through Bluesky's DM servers (not end-to-end encrypted) and to Anthropic's API, which deletes them within 30 days (up to 2 years if flagged for a policy violation, or as law requires) and by default doesn't train on them.
 - Nathan's server stores them encrypted. Nobody, Nathan included, reads anything until you choose what may be used. That rests on how it's built and on Nathan's word: he runs the server, so it's no cryptographic guarantee against him.
-- At the end you cut anything, then choose. Say "stop" any time to delete it all from Nathan's server.
+- At the end you cut anything, then choose. Say "stop" any time to delete it all from Nathan's server (backups clear within 2 days).
 - Everything is deleted by ${c.deleteBy}.
 
 More: ${c.aboutUrl}
@@ -127,7 +126,7 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
     'Just checking: "stop" deletes everything (this interview, your intake answers, your numbers) right now, and it can\'t be undone. Send "stop" again within 10 minutes to confirm. Anything else and we carry on.',
 
   stopDone:
-    "Done. Everything on Nathan's server is deleted, and I'm clearing this conversation on my side too. Thanks for your time. If you ever want to start fresh while the study is open, just DM me.",
+    "Done. Everything on Nathan's server is deleted (its short-lived backups clear within 2 days), and I'm clearing this conversation on my side too. Thanks for your time. If you ever want to start fresh while the study is open, just DM me.",
 
   pauseAck:
     "Paused. Take as long as you like, hours or days. When you're back, just say anything and we'll pick up where we left off. (If it's busy when you return, you might wait briefly in line.)",

@@ -19,7 +19,7 @@ import type { Budget } from './budget.js'
 import type { Chat, ChatEvent } from './chat.js'
 import type { Keyring } from './crypto.js'
 import type { MetricsSink } from './metrics.js'
-import type { Effects, Engine } from './engine.js'
+import { normalize, type Effects, type Engine } from './engine.js'
 import { graphemes } from './engine/text.js'
 import { COPY } from './guide/copy.js'
 import { SECTION_ORDER } from './guide/guide.js'
@@ -28,7 +28,7 @@ import { Arrivals, type Pass } from './loop/arrivals.js'
 import { InboundQueue } from './loop/inbound.js'
 import { IDLE_MS, MAX_ACTIVE, Slots } from './loop/slots.js'
 import { Outbox, type Outbound } from './store/outbox.js'
-import { pidTag, type Participants } from './store/participants.js'
+import { NoSuchParticipant, pidTag, type Participants } from './store/participants.js'
 
 export type LinkKind = Extract<Outbound, { link: string }>['link']
 export type LoopEngine = Pick<Engine, 'handle' | 'begin' | 'apply' | 'forceStrike'>
@@ -70,8 +70,13 @@ export const TURNS_PER_HOUR = 30
 /** Joined text per turn; later messages wait for the next turn. At least one message is always taken. */
 export const MAX_TURN_GRAPHEMES = 4000
 const HOUR_MS = 60 * 60 * 1000
-/** After a failed begin, wait this long before retrying (handle failures wait out their lease instead). */
+/** After a failed begin, wait this long before retrying. */
 const RETRY_MS = 2 * 60 * 1000
+const MIN_MS = 60 * 1000
+/** After the n-th consecutive failed turn, wait min(2^n minutes, this) before retrying the participant. */
+const MAX_BACKOFF_MS = 30 * MIN_MS
+/** After this many consecutive failed turns, stop retrying until a new message arrives. */
+const MAX_FAILURES = 5
 /** Pages of chat log drained per tick. */
 const MAX_POLL_PAGES = 50
 const CURSOR_KEY = 'loop:cursor'
@@ -86,6 +91,10 @@ export class Loop {
   private readonly arrivals: Arrivals
   private readonly clock: () => number
   private readonly retryAt = new Map<string, number>()
+  /** Consecutive failed turns per participant (in memory: a restart retries once, under the lease). */
+  private readonly failures = new Map<string, { n: number; until: number; abandoned: boolean; lastId: number }>()
+  /** Daily cap reached: the participant's turn waits until the next local midnight. */
+  private readonly holdUntil = new Map<string, number>()
   /** Log state transitions only: participants currently rate-limited, and those whose sends are failing. */
   private readonly limited = new Set<string>()
   private readonly sendFailing = new Set<string>()
@@ -127,7 +136,8 @@ export class Loop {
         try {
           try {
             this.d.participants.get(pid)
-          } catch {
+          } catch (e) {
+            if (!(e instanceof NoSuchParticipant)) throw e // keep the marker: retried next tick
             this.d.participants.clearDiscardPending(pid) // orphaned marker: the row is already gone
             continue
           }
@@ -136,14 +146,28 @@ export class Loop {
           log.error('turn_failed', e, { pid: pidTag(pid) })
         }
       }
+      let polled = true
       try {
         await this.poll(now)
       } catch (e) {
+        polled = false
         log.error('chat_error', e)
       }
       await this.schedule(now)
-      await Promise.all(this.inbound.ready(now).map((pid) => this.turn(pid, now)))
+      // One participant's failure (or slow model call) must not hold up the others: each turn is
+      // isolated, and each participant's replies go out as soon as their own turn is done.
+      await Promise.all(
+        this.inbound.ready(now).map(async (pid) => {
+          try {
+            await this.turn(pid, now)
+          } catch (e) {
+            log.error('turn_failed', e, { pid: pidTag(pid) })
+          }
+          await this.drainOne(pid, now)
+        }),
+      )
       await this.drain(now)
+      if (polled) this.d.metrics?.tickSucceeded?.(now)
     })
   }
 
@@ -179,7 +203,7 @@ export class Loop {
       started: (pid) => this.slots.started(pid),
       hasPendingInbound: (pid) => this.inbound.pending(pid),
       discard: (pid, farewell, unlessDone) => this.discardNow(pid, farewell, unlessDone),
-      strike: (pid, now) => this.run(pid, now, () => this.d.engine.forceStrike(pid, null, now), []),
+      strike: async (pid, now) => (await this.run(pid, now, () => this.d.engine.forceStrike(pid, null, now), [])) !== 'failed',
       nudged: (pid) => this.meta(nudgedKey(pid)) !== null,
       nudge: (pid, texts, now, withConsentLink) =>
         this.d.db.transaction(() => {
@@ -213,6 +237,8 @@ export class Loop {
     this.d.participants.discard(pid)
     this.d.metrics?.discarded()
     this.retryAt.delete(pid)
+    this.failures.delete(pid)
+    this.holdUntil.delete(pid)
     this.limited.delete(pid)
     this.sendFailing.delete(pid)
     log.event('discarded', { pid: pidTag(pid) })
@@ -293,10 +319,15 @@ export class Loop {
     return ahead > 0 || this.slots.active(now, pid) >= MAX_ACTIVE
   }
 
-  /** The line, FIFO, then anyone past intake still waiting for a first turn. */
+  /** The line, FIFO, then anyone past intake still waiting for a first turn. One failure doesn't stop the rest. */
   private async schedule(now: number): Promise<void> {
-    for (const pid of this.slots.queued()) await this.admit(pid, now)
-    for (const pid of this.slots.awaitingBegin()) await this.admit(pid, now)
+    for (const pid of [...this.slots.queued(), ...this.slots.awaitingBegin()]) {
+      try {
+        await this.admit(pid, now)
+      } catch (e) {
+        log.error('turn_failed', e, { pid: pidTag(pid) })
+      }
+    }
   }
 
   private enqueueInLine(pid: string, now: number): void {
@@ -311,27 +342,102 @@ export class Loop {
 
   private async begin(pid: string, now: number): Promise<void> {
     if ((this.retryAt.get(pid) ?? 0) > now) return
-    if (await this.run(pid, now, () => this.d.engine.begin(pid, now), [])) this.retryAt.delete(pid)
-    else this.retryAt.set(pid, now + RETRY_MS)
+    const r = await this.run(pid, now, () => this.d.engine.begin(pid, now), [])
+    if (r === 'failed') this.retryAt.set(pid, now + RETRY_MS)
+    // Daily cap: nothing changes before the next local day, so don't ask again until then.
+    else if (r === 'deferred') this.retryAt.set(pid, this.d.budget.nextDay(now))
+    else this.retryAt.delete(pid)
   }
 
-  /** Compute, resolve links, apply. False if it threw (logged). A false from apply (stale) sends nothing. */
-  private async run(pid: string, now: number, compute: () => Promise<Effects>, ids: number[]): Promise<boolean> {
+  /**
+   * Compute, resolve links, apply. 'failed' if it threw (logged); 'stale' if apply refused (nothing
+   * sent); 'deferred' for the daily cap's effects. Spend is metered whatever apply does: a model call
+   * that was paid for is recorded even if its effects are stale or apply throws.
+   */
+  private async run(
+    pid: string,
+    now: number,
+    compute: () => Promise<Effects>,
+    ids: number[],
+  ): Promise<'applied' | 'stale' | 'deferred' | 'discarded' | 'failed'> {
     try {
       const e = await compute()
       // Never speculative (R17): handle may act ("yes" in strike redacts), so act on what it returns.
       if (e.struck) this.inbound.resetGuard(pid)
       if (e.discard) {
         await this.discardNow(pid, COPY.stopDone)
-        return true
+        return 'discarded'
       }
-      const applied = this.d.engine.apply(pid, this.resolve(pid, e), ids)
-      if (applied && ids.length > 0) this.d.metrics?.turn()
-      return true
+      let applied: boolean
+      try {
+        applied = this.d.engine.apply(pid, this.resolve(pid, e), ids)
+      } catch (err) {
+        this.meterLost(pid, e)
+        throw err
+      }
+      if (!applied) {
+        this.meterLost(pid, e)
+        return 'stale'
+      }
+      if (e.deferred) return 'deferred'
+      if (ids.length > 0) this.d.metrics?.turn()
+      return 'applied'
     } catch (err) {
       log.error('turn_failed', err, { pid: pidTag(pid) })
-      return false
+      return 'failed'
     }
+  }
+
+  /** Effects that weren't applied still cost what their model call cost: record it on its own. */
+  private meterLost(pid: string, e: Effects): void {
+    if (!e.spendUsd) return
+    try {
+      this.d.budget.record(pid, e.spendUsd, e.now)
+    } catch (err) {
+      log.error('turn_failed', err, { pid: pidTag(pid) })
+    }
+  }
+
+  /**
+   * Why the participant's inbound must wait (null: it needn't). Waiting in line, no first turn yet,
+   * back after 48 h idle with every slot taken ('requeue'), rate-limited, held by the daily cap, or
+   * backing off after failed turns.
+   */
+  private held(pid: string, p: { queued: boolean; section: string; lastActiveAt: number }, now: number, lastId: number): 'wait' | 'requeue' | null {
+    if (p.queued || (p.section === 'warmup' && !this.slots.started(pid))) return 'wait'
+    const afterGrace = now >= this.d.window.graceEnds.getTime()
+    if (!afterGrace && (SECTION_ORDER as string[]).includes(p.section) && now - p.lastActiveAt >= IDLE_MS && this.mustWait(pid, false, now)) {
+      return 'requeue'
+    }
+    if (this.inbound.turnsSince(pid, now - HOUR_MS) >= TURNS_PER_HOUR) {
+      if (!this.limited.has(pid)) log.event('rate_limited', { pid: pidTag(pid) })
+      this.limited.add(pid)
+      return 'wait'
+    }
+    this.limited.delete(pid)
+    const hold = this.holdUntil.get(pid)
+    if (hold !== undefined) {
+      if (hold > now) return 'wait'
+      this.holdUntil.delete(pid)
+    }
+    const f = this.failures.get(pid)
+    if (f) {
+      if (f.abandoned && lastId <= f.lastId) return 'wait'
+      if (!f.abandoned && f.until > now) return 'wait'
+    }
+    return null
+  }
+
+  /** A failed turn: back off exponentially; after MAX_FAILURES, wait for a new message. */
+  private failed(pid: string, now: number, lastId: number): void {
+    const f = this.failures.get(pid) ?? { n: 0, until: 0, abandoned: false, lastId: 0 }
+    if (f.abandoned) f.n = MAX_FAILURES - 1 // a new message earned one more try
+    f.n++
+    f.lastId = lastId
+    f.abandoned = f.n >= MAX_FAILURES
+    f.until = now + Math.min(2 ** f.n * MIN_MS, MAX_BACKOFF_MS)
+    this.failures.set(pid, f)
+    if (f.abandoned) log.event('turn_abandoned', { pid: pidTag(pid) })
   }
 
   /** One turn for one participant: unprocessed inbound, joined (up to MAX_TURN_GRAPHEMES), in one engine call. */
@@ -342,21 +448,27 @@ export class Loop {
     } catch {
       return
     }
-    // Waiting in line, or the first turn hasn't happened: the inbound waits.
-    if (p.queued || (p.section === 'warmup' && !this.slots.started(pid))) return
-    const afterGrace = now >= this.d.window.graceEnds.getTime()
-    if (!afterGrace && SECTION_ORDER.includes(p.section) && now - p.lastActiveAt >= IDLE_MS && this.mustWait(pid, false, now)) {
-      this.enqueueInLine(pid, now) // back after giving up the slot, and it's busy
-      return
-    }
-    if (this.inbound.turnsSince(pid, now - HOUR_MS) >= TURNS_PER_HOUR) {
-      if (!this.limited.has(pid)) log.event('rate_limited', { pid: pidTag(pid) })
-      this.limited.add(pid)
-      return
-    }
-    this.limited.delete(pid)
     const all = this.inbound.take(pid, now)
     if (!all) return
+    const lastId = all[all.length - 1]!.id
+    const hold = this.held(pid, p, now, lastId)
+    if (hold !== null) {
+      // "stop" is honoured whatever holds the rest (the welcome promises "say stop any time"): only
+      // the stop messages go to the engine, one at a time (stopConfirm, then stop → discard). The
+      // engine's stop flow makes no model call and never begins or promotes anyone.
+      let rest = all.length
+      for (const m of all) {
+        if (normalize(m.text) !== 'stop') continue
+        const r = await this.run(pid, now, () => this.d.engine.handle(pid, m.text, now), [m.id])
+        if (r === 'discarded') return
+        if (r !== 'applied') break
+        rest--
+      }
+      this.inbound.release(pid)
+      if (hold === 'requeue' && rest > 0) this.enqueueInLine(pid, now) // back after giving up the slot, and it's busy
+      return
+    }
+    const afterGrace = now >= this.d.window.graceEnds.getTime()
     const batch = [all[0]!]
     for (let i = 1, n = graphemes(all[0]!.text); i < all.length; i++) {
       n += 2 + graphemes(all[i]!.text)
@@ -364,12 +476,22 @@ export class Loop {
       batch.push(all[i]!)
     }
     const text = batch.map((m) => m.text).join('\n\n')
-    const ok = await this.run(pid, now, () => (afterGrace ? this.d.engine.forceStrike(pid, text, now) : this.d.engine.handle(pid, text, now)), batch.map((m) => m.id))
-    // On failure the lease stays and expires: the retry waits instead of hammering a failing model.
-    if (ok) {
-      this.inbound.release(pid)
-      log.event('turn_sent', { pid: pidTag(pid) })
+    const r = await this.run(pid, now, () => (afterGrace ? this.d.engine.forceStrike(pid, text, now) : this.d.engine.handle(pid, text, now)), batch.map((m) => m.id))
+    if (r === 'discarded') return
+    if (r === 'failed') {
+      // The lease stays too (it outlives a restart, which forgets the backoff).
+      this.failed(pid, now, lastId)
+      return
     }
+    this.failures.delete(pid)
+    this.inbound.release(pid)
+    if (r === 'deferred') {
+      // Daily cap: the message waits, unanswered, until the next local day (backTomorrow went once).
+      this.holdUntil.set(pid, this.d.budget.nextDay(now))
+      log.event('turn_deferred', { pid: pidTag(pid) })
+      return
+    }
+    if (r === 'applied') log.event('turn_sent', { pid: pidTag(pid) })
   }
 
   private resolve(pid: string, e: Effects): Effects {
@@ -385,13 +507,18 @@ export class Loop {
    * send stops that participant's drain for this pass, keeping order.
    */
   private async drain(now: number): Promise<void> {
-    for (const pid of this.outbox.pending()) {
-      let convoId: string
-      try {
-        convoId = this.d.participants.convoId(pid)
-      } catch {
-        continue
-      }
+    for (const pid of this.outbox.pending()) await this.drainOne(pid, now)
+  }
+
+  /** Send one participant's unsent rows, in order. Never throws. */
+  private async drainOne(pid: string, now: number): Promise<void> {
+    let convoId: string
+    try {
+      convoId = this.d.participants.convoId(pid)
+    } catch {
+      return
+    }
+    try {
       for (let row = this.next(pid); row; row = this.next(pid)) {
         const text = 'text' in row.item ? row.item.text : this.d.linkFor(pid, row.item.link)
         try {
@@ -404,6 +531,8 @@ export class Loop {
         this.sendFailing.delete(pid)
         this.outbox.markSent(row.id, now)
       }
+    } catch (err) {
+      log.error('chat_error', err, { pid: pidTag(pid) })
     }
   }
 

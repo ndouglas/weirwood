@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { AlreadyParticipating, Participants, pidTag } from '../src/store/participants.js'
+import { describe, expect, it, vi } from 'vitest'
+import { AlreadyParticipating, NoSuchParticipant, Participants, pidTag } from '../src/store/participants.js'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { testKeyring, tempDb, tempDbFile } from './helpers.js'
 
@@ -134,6 +134,39 @@ describe('Participants', () => {
     } finally {
       db.close()
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('a busy WAL checkpoint after the committed delete is retried, then logged as scrub_incomplete, never thrown', () => {
+    const { db, p } = setup()
+    const a = p.create(DID, CONVO, 1000)
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as typeof process.stdout.write)
+    const real = db.pragma.bind(db)
+    const pragma = vi.spyOn(db, 'pragma').mockImplementation(((src: string, o?: unknown) =>
+      src.startsWith('wal_checkpoint') ? [{ busy: 1, log: 0, checkpointed: 0 }] : real(src, o as never)) as typeof db.pragma)
+    try {
+      expect(p.discard(a.id)).toBe(false)
+      expect(pragma.mock.calls.filter((c) => String(c[0]).startsWith('wal_checkpoint'))).toHaveLength(3)
+      expect(() => p.get(a.id)).toThrow(NoSuchParticipant)
+      expect(out.mock.calls.filter((c) => String(c[0]).includes('"event":"scrub_incomplete"'))).toHaveLength(1)
+    } finally {
+      pragma.mockRestore()
+      out.mockRestore()
+    }
+  })
+
+  it('discarding someone with a tier after an export flags reexport_needed and logs reexport_flagged', () => {
+    const { db, p } = setup()
+    const a = p.create(DID, CONVO, 1000)
+    p.setTier(a.id, 'quotes', false)
+    db.prepare("INSERT INTO meta (key, value) VALUES ('exported_at', '1')").run()
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as typeof process.stdout.write)
+    try {
+      p.discard(a.id)
+      expect(db.prepare("SELECT value FROM meta WHERE key = 'reexport_needed'").get()).toEqual({ value: '1' })
+      expect(out.mock.calls.filter((c) => String(c[0]).includes('"event":"reexport_flagged"'))).toHaveLength(1)
+    } finally {
+      out.mockRestore()
     }
   })
 })

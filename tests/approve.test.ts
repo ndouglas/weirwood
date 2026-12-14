@@ -63,7 +63,7 @@ function setup(opts: { publishedAt?: Date | null } = {}) {
     db, participants, tokens, metrics, derived,
     kick: async () => {},
     notify: (pid, text) => void notified.push({ pid, text }),
-    discard: async (pid) => participants.discard(pid),
+    discard: async (pid) => void participants.discard(pid),
     deleteBy: DELETE_BY,
     publishedAt,
     clock: () => NOW,

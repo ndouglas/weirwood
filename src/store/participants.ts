@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3'
 import { randomBytes } from 'node:crypto'
 import type { Keyring } from '../crypto.js'
+import { log } from '../log.js'
 import type { CapturedFields, IntakeAnswers, PidTag, Section, Tier } from '../types.js'
 
 export type { Section, Tier }
@@ -22,6 +23,14 @@ export class AlreadyParticipating extends Error {
   constructor() {
     super('already participating')
     this.name = 'AlreadyParticipating'
+  }
+}
+
+/** The participant row doesn't exist (never did, or was discarded). */
+export class NoSuchParticipant extends Error {
+  constructor() {
+    super('no such participant')
+    this.name = 'NoSuchParticipant'
   }
 }
 
@@ -89,7 +98,7 @@ export class Participants {
 
   get(id: string): Participant {
     const r = this.db.prepare(`SELECT ${COLS} FROM participants WHERE id = ?`).get(id) as Row | undefined
-    if (!r) throw new Error('no such participant')
+    if (!r) throw new NoSuchParticipant()
     return toParticipant(r)
   }
 
@@ -128,13 +137,13 @@ export class Participants {
 
   fields(id: string): CapturedFields {
     const r = this.db.prepare('SELECT fields_sealed FROM participants WHERE id = ?').get(id) as { fields_sealed: Buffer | null } | undefined
-    if (!r) throw new Error('no such participant')
+    if (!r) throw new NoSuchParticipant()
     return r.fields_sealed ? (JSON.parse(this.keys.open(this.dataKey(id), r.fields_sealed, `${id}:fields`)) as CapturedFields) : {}
   }
 
   intake(id: string): IntakeAnswers | null {
     const r = this.db.prepare('SELECT intake_sealed FROM participants WHERE id = ?').get(id) as { intake_sealed: Buffer | null } | undefined
-    if (!r) throw new Error('no such participant')
+    if (!r) throw new NoSuchParticipant()
     return r.intake_sealed ? (JSON.parse(this.keys.open(this.dataKey(id), r.intake_sealed, `${id}:intake`)) as IntakeAnswers) : null
   }
 
@@ -153,19 +162,19 @@ export class Participants {
 
   did(id: string): string {
     const r = this.db.prepare('SELECT did_sealed FROM participants WHERE id = ?').get(id) as { did_sealed: Buffer } | undefined
-    if (!r) throw new Error('no such participant')
+    if (!r) throw new NoSuchParticipant()
     return this.keys.open(this.dataKey(id), r.did_sealed, `${id}:did`)
   }
 
   convoId(id: string): string {
     const r = this.db.prepare('SELECT convo_id_sealed FROM participants WHERE id = ?').get(id) as { convo_id_sealed: Buffer } | undefined
-    if (!r) throw new Error('no such participant')
+    if (!r) throw new NoSuchParticipant()
     return this.keys.open(this.dataKey(id), r.convo_id_sealed, `${id}:convo_id`)
   }
 
   dataKey(id: string): Buffer {
     const r = this.db.prepare('SELECT wrapped_key FROM participants WHERE id = ?').get(id) as { wrapped_key: Buffer } | undefined
-    if (!r) throw new Error('no such participant')
+    if (!r) throw new NoSuchParticipant()
     return this.keys.unwrap(r.wrapped_key, id)
   }
 
@@ -206,19 +215,36 @@ export class Participants {
    * Delete the participant and everything dependent (ON DELETE CASCADE), then VACUUM and
    * checkpoint-truncate the WAL so no deleted page survives in the db or -wal file.
    * Must not be called inside a transaction (VACUUM cannot run in one).
+   * Once the delete has committed, a busy checkpoint doesn't throw (the farewell and the leave must
+   * still happen): it is retried like Transcript.redact's, then logged as `scrub_incomplete`; the next
+   * discard, redact or SQLite's own checkpoint finishes the job. Returns whether the scrub completed.
    */
-  discard(id: string): void {
+  discard(id: string): boolean {
+    let flagged = false
     this.db.transaction(() => {
       const gone = this.db.prepare('DELETE FROM participants WHERE id = ? RETURNING tier').get(id) as { tier: Tier | null } | undefined
       // Someone who had chosen a tier may be in the last export: it is now out of date (Task 14).
       if (gone?.tier) {
-        this.db.prepare("INSERT OR REPLACE INTO meta (key, value) SELECT 'reexport_needed', '1' WHERE EXISTS (SELECT 1 FROM meta WHERE key = 'exported_at')").run()
+        flagged = this.db.prepare("INSERT OR REPLACE INTO meta (key, value) SELECT 'reexport_needed', '1' WHERE EXISTS (SELECT 1 FROM meta WHERE key = 'exported_at')").run().changes > 0
       }
       // Engine and loop state (src/engine/state.ts, src/loop/inbound.ts) live in meta, which has no foreign key to cascade.
       this.db.prepare("DELETE FROM meta WHERE key LIKE 'engine:%:' || ? OR key LIKE 'loop:%:' || ?").run(id, id)
     })()
-    this.db.exec('VACUUM')
-    const r = this.db.pragma('wal_checkpoint(TRUNCATE)') as { busy: number }[]
-    if (r[0]?.busy) throw new Error('wal checkpoint busy after discard')
+    if (flagged) log.event('reexport_flagged')
+    let scrubbed = false
+    try {
+      this.db.exec('VACUUM')
+      for (let attempt = 0; attempt < 3 && !scrubbed; attempt++) {
+        if (attempt > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * attempt)
+        const r = this.db.pragma('wal_checkpoint(TRUNCATE)') as { busy: number }[]
+        scrubbed = !r[0]?.busy
+      }
+    } catch (e) {
+      // VACUUM itself can fail (SQLITE_BUSY): the delete is committed, so this is a scrub problem only.
+      log.error('scrub_incomplete', e, { pid: pidTag(id) })
+      return false
+    }
+    if (!scrubbed) log.event('scrub_incomplete', { pid: pidTag(id) })
+    return scrubbed
   }
 }

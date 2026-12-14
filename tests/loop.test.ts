@@ -52,13 +52,13 @@ function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; 
     },
   })
   let msg = 0
-  const message = (convoId: string, senderDid: string, text: string): ChatEvent => ({
+  const message = (convoId: string, senderDid: string, text: string, sentAt = T0): ChatEvent => ({
     kind: 'message',
     convoId,
     senderDid,
     messageId: `msg-${convoId}-${++msg}-${Math.random()}`,
     text,
-    sentAt: new Date(T0),
+    sentAt: new Date(sentAt),
   })
   /** Texts sent to a convo, in order. */
   const sentTo = (convoId: string) => chat.sent.filter((s) => s.convoId === convoId).map((s) => s.text)
@@ -229,6 +229,45 @@ describe('Loop: arrivals', () => {
     expect(poll).toHaveBeenLastCalledWith(before)
   })
 
+  it('(I2a) a message that fails to persist three times in a row is skipped, so the cursor moves on', async () => {
+    const w = world()
+    await ready(w)
+    const a = await join(w, 1)
+    const b = await join(w, 2)
+    const cursor = () => (w.db.prepare("SELECT value FROM meta WHERE key = 'loop:cursor'").get() as { value: string }).value
+    const before = cursor()
+    const bad = w.message(a.convo, a.did, 'poison')
+    const good = w.message(b.convo, b.did, 'fine')
+    const real = w.keys.seal.bind(w.keys)
+    vi.spyOn(w.keys, 'seal').mockImplementation((dek, text, aad) => {
+      if (text === 'poison') throw new Error('bad row')
+      return real(dek, text, aad)
+    })
+    vi.spyOn(w.chat, 'pollLog').mockImplementation(async () => ({ events: [bad, good], cursor: 'after', more: false }))
+    await w.loop.tick(T0 + MIN)
+    await w.loop.tick(T0 + 2 * MIN)
+    expect(cursor()).toBe(before)
+    expect(logged('inbound_skipped')).toBe(0)
+    await w.loop.tick(T0 + 3 * MIN)
+    expect(cursor()).toBe('after')
+    expect(logged('inbound_skipped')).toBe(1)
+    expect(w.sentTo(b.convo).at(-1)).toMatch(/^reply \d+$/)
+  })
+
+  it('(I9) a "not open yet" refusal is forgotten when the window opens', async () => {
+    const w = world()
+    const early = WINDOW.opens.getTime() - MIN
+    await ready(w, early)
+    w.chat.setProfile('did:plc:early', OLD)
+    w.chat.queueEvents([w.message('c-e', 'did:plc:early', 'hi')])
+    await w.loop.tick(early)
+    expect(w.sentTo('c-e')).toEqual([COPY.notOpenYet])
+    w.chat.queueEvents([w.message('c-e', 'did:plc:early', 'open now?')])
+    await w.loop.tick(WINDOW.opens.getTime())
+    expect(w.participants.byDid('did:plc:early')).not.toBeNull()
+    expect(w.sentTo('c-e')[1]).toBe(COPY.welcome({ aboutUrl: 'https://w.test/about', deleteBy: 'June 30, 2027' }))
+  })
+
   it('leaves a convo with no other members', async () => {
     const w = world()
     await ready(w)
@@ -393,8 +432,9 @@ describe('Loop: turns (Review Focus 2)', () => {
     const calls0 = w.model.requests.length
     let t = T0
     const say = async (text: string) => {
-      w.chat.queueEvents([w.message(convo, 'did:plc:p1', text)])
-      await w.loop.tick((t += 20_000))
+      t += 20_000
+      w.chat.queueEvents([w.message(convo, 'did:plc:p1', text, t)])
+      await w.loop.tick(t)
     }
     await say('ping')
     await say('pong')
@@ -414,13 +454,25 @@ describe('Loop: turns (Review Focus 2)', () => {
     expect(meta).toContain(pid)
   })
 
+  it('loop guard: times messages by when they were sent, not when they were polled', async () => {
+    const w = world()
+    await ready(w)
+    const { convo } = await join(w, 1)
+    const calls0 = w.model.requests.length
+    // Sent minutes apart (a human), but all seen by one poll after an outage.
+    w.chat.queueEvents([1, 2, 3, 4].map((i) => w.message(convo, 'did:plc:p1', 'same', T0 + i * MIN)))
+    await w.loop.tick(T0 + 10 * MIN)
+    expect(w.model.requests.length - calls0).toBe(1)
+    expect(w.sentTo(convo)).not.toContain(COPY.loopPaused)
+  })
+
   it('loop guard: the same answer four times over minutes is a human, not a loop', async () => {
     const w = world()
     await ready(w)
     const { convo } = await join(w, 1)
     const calls0 = w.model.requests.length
     for (let i = 1; i <= 4; i++) {
-      w.chat.queueEvents([w.message(convo, 'did:plc:p1', '4')])
+      w.chat.queueEvents([w.message(convo, 'did:plc:p1', '4', T0 + i * MIN)])
       await w.loop.tick(T0 + i * MIN)
     }
     expect(w.model.requests.length - calls0).toBe(4)
@@ -757,3 +809,242 @@ describe('Loop: logging', () => {
   })
 })
 
+
+describe('Loop: final review fixes', () => {
+  /** A world whose engine handle can be scripted per participant. */
+  const scripted = (over: Partial<LoopEngine> & { onHandle?: (pid: string) => void | Promise<void> }) =>
+    world({
+      wrap: (e) => ({
+        handle: async (pid, text, now) => {
+          await over.onHandle?.(pid)
+          return e.handle(pid, text, now)
+        },
+        begin: over.begin ?? ((pid, now) => e.begin(pid, now)),
+        forceStrike: (pid, text, now) => e.forceStrike(pid, text, now),
+        apply: over.apply ?? ((pid, eff, ids) => e.apply(pid, eff, ids)),
+      }),
+    })
+
+  async function fill(w: World) {
+    for (let i = 1; i <= 20; i++) await join(w, i)
+    return join(w, 21)
+  }
+
+  it('(I1) "stop" is honoured while queued: stop, stop discards with stopDone, and nobody is begun', async () => {
+    const w = world()
+    await ready(w)
+    const x = await fill(w)
+    expect(w.participants.get(x.pid).queued).toBe(true)
+    const calls = w.model.requests.length
+    w.chat.queueEvents([w.message(x.convo, x.did, 'Stop.')])
+    await w.loop.tick(T0 + MIN)
+    expect(w.sentTo(x.convo).at(-1)).toBe(COPY.stopConfirm)
+    expect(w.participants.get(x.pid).queued).toBe(true)
+    w.chat.queueEvents([w.message(x.convo, x.did, 'stop')])
+    await w.loop.tick(T0 + 2 * MIN)
+    expect(w.participants.byDid(x.did)).toBeNull()
+    expect(w.sentTo(x.convo).at(-1)).toBe(COPY.stopDone)
+    expect(w.chat.left).toContain(x.convo)
+    expect(w.model.requests.length).toBe(calls)
+  })
+
+  it('(I1) a queued participant\'s other messages still wait when a stop arrives with them', async () => {
+    const w = world()
+    await ready(w)
+    const x = await fill(w)
+    const calls = w.model.requests.length
+    w.chat.queueEvents([w.message(x.convo, x.did, 'hello?'), w.message(x.convo, x.did, 'stop')])
+    await w.loop.tick(T0 + MIN)
+    expect(w.sentTo(x.convo).at(-1)).toBe(COPY.stopConfirm)
+    expect(w.participants.get(x.pid).queued).toBe(true)
+    const pending = w.db.prepare('SELECT COUNT(*) AS n FROM inbound WHERE participant_id = ? AND processed_at IS NULL AND lease_until IS NULL').get(x.pid) as { n: number }
+    expect(pending.n).toBe(1)
+    expect(w.model.requests.length).toBe(calls)
+  })
+
+  it('(I1) a rate-limited participant can still stop', async () => {
+    const w = world()
+    await ready(w)
+    const { pid, convo, did } = await join(w, 1)
+    for (let i = 0; i < 30; i++) {
+      w.chat.queueEvents([w.message(convo, did, `message ${i}`)])
+      await w.loop.tick(T0 + (i + 1) * MIN)
+    }
+    const calls = w.model.requests.length
+    w.chat.queueEvents([w.message(convo, did, 'stop')])
+    await w.loop.tick(T0 + 32 * MIN)
+    expect(w.sentTo(convo).at(-1)).toBe(COPY.stopConfirm)
+    w.chat.queueEvents([w.message(convo, did, 'stop')])
+    await w.loop.tick(T0 + 33 * MIN)
+    expect(w.sentTo(convo).at(-1)).toBe(COPY.stopDone)
+    expect(() => w.participants.get(pid)).toThrow()
+    expect(w.model.requests.length).toBe(calls)
+  })
+
+  it('(I2b) one participant failing in schedule does not stop the others being begun', async () => {
+    const w = world()
+    await ready(w)
+    const mk = async (i: number) => {
+      const did = `did:plc:s${i}`
+      w.chat.setProfile(did, OLD)
+      w.chat.queueEvents([w.message(`cs${i}`, did, 'hi')])
+      await w.loop.tick(T0)
+      return w.participants.byDid(did)!.id
+    }
+    const a = await mk(1)
+    const b = await mk(2)
+    for (const pid of [a, b]) {
+      w.participants.setIntake(pid, {}, false)
+      w.participants.setSection(pid, 'warmup') // never kicked: schedule finds them
+    }
+    const real = w.participants.touch.bind(w.participants)
+    vi.spyOn(w.participants, 'touch').mockImplementation((pid, now) => {
+      if (pid === a) throw new Error('bad row')
+      return real(pid, now)
+    })
+    await expect(w.loop.tick(T0 + MIN)).resolves.toBeUndefined()
+    expect(w.transcript.all(b).length).toBeGreaterThan(0)
+    expect(w.sentTo('cs2').at(-1)).toMatch(/^reply \d+$/)
+  })
+
+  it('(I2c) one participant\'s turn throwing does not stop the others or the drain', async () => {
+    const w = world()
+    await ready(w)
+    const a = await join(w, 1)
+    const b = await join(w, 2)
+    const inbound = (w.loop as unknown as { inbound: { take: (pid: string, now: number) => unknown } }).inbound
+    const real = inbound.take.bind(inbound)
+    vi.spyOn(inbound, 'take').mockImplementation((pid: string, now: number) => {
+      if (pid === a.pid) throw new Error('bad row')
+      return real(pid, now)
+    })
+    w.chat.queueEvents([w.message(a.convo, a.did, 'one'), w.message(b.convo, b.did, 'two')])
+    await expect(w.loop.tick(T0 + MIN)).resolves.toBeUndefined()
+    expect(w.sentTo(b.convo).at(-1)).toMatch(/^reply \d+$/)
+  })
+
+  it('(I4) each participant\'s reply goes out as soon as their turn is done, not after the slowest', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    let slow = ''
+    const w = scripted({ onHandle: (pid) => (pid === slow ? gate : undefined) })
+    await ready(w)
+    const a = await join(w, 1)
+    const b = await join(w, 2)
+    slow = a.pid
+    w.chat.queueEvents([w.message(a.convo, a.did, 'slow one'), w.message(b.convo, b.did, 'fast one')])
+    const before = w.sentTo(b.convo).length
+    const tick = w.loop.tick(T0 + MIN)
+    for (let i = 0; i < 50 && w.sentTo(b.convo).length === before; i++) await new Promise((r) => setImmediate(r))
+    expect(w.sentTo(b.convo).length).toBe(before + 1)
+    release()
+    await tick
+    expect(w.sentTo(a.convo).at(-1)).toMatch(/^reply \d+$/)
+  })
+
+  it('(I5) a failing turn backs off 2, 4, 8, 16 minutes, gives up after 5, and retries on a new message', async () => {
+    let handles = 0
+    const w = scripted({
+      onHandle: () => {
+        handles++
+        throw new Error('model down')
+      },
+    })
+    await ready(w)
+    const { convo, did } = await join(w, 1)
+    const T1 = T0 + 10 * MIN
+    w.chat.queueEvents([w.message(convo, did, 'anyone?')])
+    const at = async (m: number) => w.loop.tick(T1 + m * MIN)
+    await at(0)
+    expect(handles).toBe(1)
+    await at(2)
+    expect(handles).toBe(2)
+    await at(5)
+    expect(handles).toBe(2)
+    await at(6)
+    expect(handles).toBe(3)
+    await at(13)
+    expect(handles).toBe(3)
+    await at(14)
+    expect(handles).toBe(4)
+    await at(30)
+    expect(handles).toBe(5)
+    expect(logged('turn_abandoned')).toBe(1)
+    await at(90)
+    await at(200)
+    expect(handles).toBe(5)
+    w.chat.queueEvents([w.message(convo, did, 'hello again')])
+    await at(201)
+    expect(handles).toBe(6)
+  })
+
+  it('(I5) spend is metered even when apply throws after a successful model call', async () => {
+    const w = scripted({
+      apply: undefined,
+    })
+    await ready(w)
+    const { convo, did } = await join(w, 1)
+    const engine = w.engine
+    const spy = vi.spyOn(engine, 'apply')
+    // The loop holds the wrapper, which calls the real engine.apply: make that throw for the turn.
+    spy.mockImplementation(() => {
+      throw new Error('disk full')
+    })
+    const before = w.budget.status(T0).totalUsd
+    w.chat.queueEvents([w.message(convo, did, 'expensive')])
+    await w.loop.tick(T0 + MIN)
+    expect(w.budget.status(T0).totalUsd - before).toBeCloseTo((1000 * 4 + 100 * 20) / 1e6, 10)
+  })
+
+  it('(I10) at the daily cap a participant is held until the next local midnight; no turn_sent, turns_total unchanged', async () => {
+    let handles = 0
+    const w = scripted({ onHandle: () => void handles++ })
+    await ready(w)
+    const { convo, did } = await join(w, 1)
+    w.db.prepare('INSERT INTO ledger (day, usd) VALUES (?, 100) ON CONFLICT(day) DO UPDATE SET usd = 100').run(w.budget.day(T0))
+    const sent0 = logged('turn_sent')
+    const turns = () => w.metrics.render(T0).split('\n').find((l) => l.startsWith('turns_total '))
+    const turns0 = turns()
+    w.chat.queueEvents([w.message(convo, did, 'are you there')])
+    await w.loop.tick(T0 + MIN)
+    expect(handles).toBe(1)
+    expect(w.sentTo(convo).at(-1)).toBe(COPY.backTomorrow)
+    for (let h = 1; h <= 13; h++) await w.loop.tick(T0 + h * HOUR)
+    expect(handles).toBe(1)
+    expect(logged('turn_sent')).toBe(sent0)
+    expect(turns()).toBe(turns0)
+    // 00:00 in New York is 05:00 UTC: T0 (15:00 UTC) + 14 h.
+    await w.loop.tick(T0 + 14 * HOUR)
+    expect(handles).toBe(2)
+    expect(w.sentTo(convo).at(-1)).toMatch(/^reply \d+$/)
+    expect(logged('turn_sent')).toBe(sent0 + 1)
+  })
+
+  it('(minor) a discard marker whose participant lookup fails for another reason is kept', async () => {
+    const w = world()
+    await ready(w)
+    const a = await join(w, 1)
+    w.participants.markDiscardPending(a.pid)
+    const real = w.participants.get.bind(w.participants)
+    const spy = vi.spyOn(w.participants, 'get').mockImplementation((pid) => {
+      if (pid === a.pid) throw new Error('disk I/O error')
+      return real(pid)
+    })
+    await w.loop.tick(T0 + MIN)
+    expect(w.participants.pendingDiscards()).toEqual([a.pid])
+    spy.mockRestore()
+    await w.loop.tick(T0 + 2 * MIN)
+    expect(w.participants.pendingDiscards()).toEqual([])
+  })
+
+  it('(I2d) records the last successful tick for /metrics, but not when the poll fails', async () => {
+    const w = world()
+    const line = () => w.metrics.render(T0).split('\n').find((l) => l.startsWith('last_tick_success_timestamp_seconds '))
+    expect(line()).toBe('last_tick_success_timestamp_seconds 0')
+    await w.loop.tick(T0)
+    expect(line()).toBe(`last_tick_success_timestamp_seconds ${T0 / 1000}`)
+    vi.spyOn(w.chat, 'pollLog').mockRejectedValue(new Error('down'))
+    await w.loop.tick(T0 + MIN)
+    expect(line()).toBe(`last_tick_success_timestamp_seconds ${T0 / 1000}`)
+  })
+})

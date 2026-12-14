@@ -11,6 +11,8 @@ import type { InboundQueue } from './inbound.js'
 
 /** How long a refused convo is remembered (in memory, by keyed hash) so it is never answered twice. */
 export const REFUSED_TTL_MS = 60 * 60 * 1000
+/** A message that fails to persist this many times in a row is skipped, so one bad row can't pin the cursor. */
+export const MAX_PERSIST_FAILURES = 3
 
 /** Per-drain bookkeeping: convos settled in this drain (refused, left, welcomed), so each gets one answer. */
 export type Pass = { settled: Set<string>; arrived: Set<string> }
@@ -42,6 +44,8 @@ class PersistFailed extends Error {}
  */
 export class Arrivals {
   private readonly refused = new Map<string, { until: number; left: boolean }>()
+  /** Consecutive persist failures per message (keyed hash of the message id, in memory). */
+  private readonly persistFailures = new Map<string, number>()
 
   constructor(private readonly d: ArrivalDeps) {}
 
@@ -54,6 +58,16 @@ export class Arrivals {
         await this.message(e, now, pass)
       } catch (err) {
         if (err instanceof PersistFailed) {
+          const k = this.persistKey(e.messageId)
+          const n = (this.persistFailures.get(k) ?? 0) + 1
+          if (n >= MAX_PERSIST_FAILURES) {
+            // Deterministic, most likely: skip it so everyone else's messages get through.
+            this.persistFailures.delete(k)
+            log.error('inbound_skipped', err.cause, { failures: n })
+            continue
+          }
+          if (this.persistFailures.size > 1000) this.persistFailures.clear()
+          this.persistFailures.set(k, n)
           log.error('persist_failed', err.cause)
           return false
         }
@@ -93,11 +107,14 @@ export class Arrivals {
     }
     if (this.d.participants.convoId(p.id) !== e.convoId) return this.stray(e.convoId, pass)
     let r
+    // The loop guard times messages by when they were sent, not when this poll saw them.
+    const sentAt = e.sentAt.getTime()
     try {
-      r = this.d.inbound.persist(p.id, e.messageId, e.text, now)
+      r = this.d.inbound.persist(p.id, e.messageId, e.text, now, Number.isFinite(sentAt) ? sentAt : now)
     } catch (err) {
       throw new PersistFailed('persist', { cause: err })
     }
+    if (this.persistFailures.size > 0) this.persistFailures.delete(this.persistKey(e.messageId))
     if (r === 'stored') log.event('inbound_received', { pid: pidTag(p.id) })
   }
 
@@ -121,6 +138,10 @@ export class Arrivals {
     pass.settled.add(convoId)
     if (!r.left) r.left = await this.bestEffort(() => this.d.chat.leave(convoId))
     return true
+  }
+
+  private persistKey(messageId: string): string {
+    return this.d.keys.lookupHash(`persist\n${messageId}`)
   }
 
   private refusedKey(convoId: string): string {
@@ -153,7 +174,9 @@ export class Arrivals {
       const text = refusal
       await this.bestEffort(() => this.d.chat.send(convoId, text))
       const left = await this.bestEffort(() => this.d.chat.leave(convoId))
-      this.refused.set(this.refusedKey(convoId), { until: now + REFUSED_TTL_MS, left })
+      // "Not open yet" is forgotten when the window opens, so a retry then is welcomed.
+      const until = refusal === COPY.notOpenYet ? Math.min(now + REFUSED_TTL_MS, opens.getTime()) : now + REFUSED_TTL_MS
+      this.refused.set(this.refusedKey(convoId), { until, left })
       log.event(refusal === COPY.gateRefused ? 'refused_gate' : 'refused_closed')
       return
     }

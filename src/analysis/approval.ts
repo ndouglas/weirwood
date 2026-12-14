@@ -156,7 +156,8 @@ export function applyApproval(d: Derived, tier: Tier, choice: { quotes: number[]
 
 /** After an export, anything that changes what it would contain marks it stale. Call inside the writing transaction. */
 export function markReexportIfExported(db: Database.Database): void {
-  db.prepare(`INSERT OR REPLACE INTO meta (key, value) SELECT '${REEXPORT_KEY}', '1' WHERE EXISTS (SELECT 1 FROM meta WHERE key = '${EXPORTED_AT_KEY}')`).run()
+  const r = db.prepare(`INSERT OR REPLACE INTO meta (key, value) SELECT '${REEXPORT_KEY}', '1' WHERE EXISTS (SELECT 1 FROM meta WHERE key = '${EXPORTED_AT_KEY}')`).run()
+  if (r.changes > 0) log.event('reexport_flagged')
 }
 
 export type ApprovalDeps = {

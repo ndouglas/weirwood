@@ -31,11 +31,14 @@ export class InboundQueue {
     private readonly outbox: Outbox,
   ) {}
 
-  /** Persist a participant's message once. 'dropped' (loop guard) rows are stored processed and empty. */
-  persist(pid: string, messageId: string, text: string, now: number): 'stored' | 'duplicate' | 'dropped' {
+  /**
+   * Persist a participant's message once. 'dropped' (loop guard) rows are stored processed and empty.
+   * `sentAt` (when the participant sent it) times the loop guard; it defaults to `now`.
+   */
+  persist(pid: string, messageId: string, text: string, now: number, sentAt: number = now): 'stored' | 'duplicate' | 'dropped' {
     return this.db.transaction((): 'stored' | 'duplicate' | 'dropped' => {
       if (this.exists(messageId)) return 'duplicate'
-      if (this.guard(pid, text, now)) {
+      if (this.guard(pid, text, now, sentAt)) {
         this.insertEmpty(pid, messageId, now)
         return 'dropped'
       }
@@ -104,7 +107,7 @@ export class InboundQueue {
   }
 
   /** Update the guard with this message; true if it should be dropped. */
-  private guard(pid: string, text: string, now: number): boolean {
+  private guard(pid: string, text: string, now: number, sentAt: number): boolean {
     const raw = (this.db.prepare('SELECT value FROM meta WHERE key = ?').get(guardKey(pid)) as { value: string } | undefined)?.value
     const g: Guard = raw ? (JSON.parse(raw) as Guard) : { h: [], t: [], paused: false }
     const h = this.keys.lookupHash(`loop-guard\n${pid}\n${text}`).slice(0, 32)
@@ -114,8 +117,8 @@ export class InboundQueue {
       else g.paused = false
     }
     g.h = [...g.h, h].slice(-4)
-    g.t = [...g.t, now].slice(-4)
-    if (!drop && g.h.length === 4 && g.h[0] === g.h[2] && g.h[1] === g.h[3] && now - g.t[0]! <= LOOP_GUARD_WINDOW_MS) {
+    g.t = [...g.t, sentAt].slice(-4)
+    if (!drop && g.h.length === 4 && g.h[0] === g.h[2] && g.h[1] === g.h[3] && Math.abs(sentAt - g.t[0]!) <= LOOP_GUARD_WINDOW_MS) {
       g.paused = true
       drop = true
       this.outbox.enqueue(pid, { text: COPY.loopPaused }, now)

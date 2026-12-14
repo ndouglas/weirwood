@@ -13,7 +13,7 @@ import type { Tier } from './types.js'
 
 export const TIERS: Tier[] = ['discard', 'numbers', 'paraphrase', 'quotes', 'transcript', 'idgaf']
 
-export type MetricsSink = { turn(): void; started(): void; discarded(): void }
+export type MetricsSink = { turn(): void; started(): void; discarded(): void; tickSucceeded?(now: number): void }
 
 export class Metrics implements MetricsSink {
   constructor(
@@ -25,6 +25,8 @@ export class Metrics implements MetricsSink {
   private turns = 0
   private starts = 0
   private discards = 0
+  /** Epoch ms of the last tick whose poll succeeded and that ran to the end (0: none yet). */
+  private lastTick = 0
 
   turn(): void {
     this.turns++
@@ -34,6 +36,9 @@ export class Metrics implements MetricsSink {
   }
   discarded(): void {
     this.discards++
+  }
+  tickSucceeded(now: number): void {
+    this.lastTick = now
   }
 
   /** A consent click was recorded (including "discard"). Monotonic: later stops and changes don't lower it. */
@@ -53,6 +58,10 @@ export class Metrics implements MetricsSink {
       `queued_interviews ${slots.queued().length}`,
       `spend_usd_total ${spend.totalUsd.toFixed(4)}`,
       `spend_usd_today ${spend.todayUsd.toFixed(4)}`,
+      // 0 until the first good tick after a (re)start; the alert waits out a startup.
+      `last_tick_success_timestamp_seconds ${Math.floor(this.lastTick / 1000)}`,
+      // 1 once a consent change, a discard or a cleared derived row has made the last export stale.
+      `reexport_needed ${this.db.prepare("SELECT 1 FROM meta WHERE key = 'reexport_needed'").get() ? 1 : 0}`,
     ]
     return lines.join('\n') + '\n'
   }

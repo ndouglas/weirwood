@@ -80,6 +80,24 @@ const msg = (id: string, did: string, text: string) => ({
 })
 
 describe('BskyChat', () => {
+  it('sends a link with a link facet at the right UTF-8 byte offsets, per split part (I8)', async () => {
+    const { chat, calls } = setup({ 'chat.bsky.convo.sendMessage': () => ({ id: 'm', rev: 'r', text: '', sender: { did: BOT }, sentAt: '2026-12-01T00:00:00.000Z' }) })
+    await chat.login()
+    const url = 'https://w.test/consent/tok123'
+    const first = 'é'.repeat(990) + '\n\n'
+    const second = `Here — your link: ${url} ✨`
+    await chat.send('c1', first + second)
+    const sent = calls.filter((c) => c.path === 'chat.bsky.convo.sendMessage').map((c) => c.body.message)
+    expect(sent).toHaveLength(2)
+    expect(sent[0].facets).toBeUndefined()
+    expect(sent[1].text).toBe(second)
+    const start = Buffer.byteLength(second.slice(0, second.indexOf(url)), 'utf8')
+    expect(sent[1].facets).toEqual([
+      { index: { byteStart: start, byteEnd: start + Buffer.byteLength(url, 'utf8') }, features: [{ $type: 'app.bsky.richtext.facet#link', uri: url }] },
+    ])
+  })
+
+
   it('sends chat calls through the chat proxy header', async () => {
     const { chat, calls } = setup({ 'chat.bsky.convo.getLog': () => ({ logs: [], cursor: 'k' }), 'chat.bsky.convo.listConvoRequests': () => ({ requests: [] }) })
     await chat.login()

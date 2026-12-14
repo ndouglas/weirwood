@@ -161,11 +161,18 @@ export function toUsage(u: {
   } as Usage
 }
 
+/**
+ * A tick waits for its slowest turn, so an interview call gets 2 minutes and one retry (the SDK
+ * default is 10 minutes and two retries). A failed turn is retried later by the loop's backoff.
+ */
+export const INTERVIEW_CLIENT = { timeout: 120_000, maxRetries: 1 } as const
+
 export class AnthropicModel implements InterviewModel {
-  private readonly client: Anthropic
+  /** Exposed for tests. */
+  readonly client: Anthropic
 
   constructor(opts: { apiKey: string; fetch?: typeof fetch; baseURL?: string }) {
-    this.client = new Anthropic({ apiKey: opts.apiKey, fetch: opts.fetch, baseURL: opts.baseURL })
+    this.client = new Anthropic({ apiKey: opts.apiKey, fetch: opts.fetch, baseURL: opts.baseURL, ...INTERVIEW_CLIENT })
   }
 
   async turn(req: TurnRequest): Promise<TurnResult> {

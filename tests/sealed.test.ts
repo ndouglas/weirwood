@@ -272,19 +272,49 @@ describe('runSealedAnalysis guards', () => {
     expect(s.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'loop:analysis_attempts:%'").get()).toBeUndefined()
   })
 
-  it('rejects anonymized transcripts that leak or are malformed, counting an attempt', async () => {
+  it('drops an anonymized transcript that leaks or is malformed, but keeps the coded row (I7)', async () => {
     const s = setup()
     const { pid } = s.add('transcript')
     const did = s.participants.did(pid)
-    for (const bad of ['P: see https://x.org', 'P: ping @alice.bsky.social', `P: ${did}`, 'P: did:plc:abc', 'no prefix here', 'P: ok\nstray']) {
-      const m = new FakeAnalysisModel(() => okDerived({ anonymizedTranscript: bad }))
+    for (const bad of ['P: see https://x.org', 'P: ping @alice.bsky.social', `P: ${did}`, 'P: did:plc:abc', 'P: did:web:example.com', 'no prefix here']) {
+      s.db.prepare('DELETE FROM derived').run()
       s.db.prepare('DELETE FROM meta').run()
-      await s.run(m)
-      expect(s.derived.has(pid), bad).toBe(false)
+      const out = await captureAsync(() => s.run(new FakeAnalysisModel(() => okDerived({ anonymizedTranscript: bad }))))
+      const d = s.derived.get(pid)
+      expect(d, bad).not.toBeNull()
+      expect(d!.coded, bad).toBe(true)
+      expect(d!.themes, bad).toEqual(['t'])
+      expect(d!.anonymizedTranscript, bad).toBeUndefined()
+      expect(out, bad).toContain('"event":"analysis_transcript_dropped"')
+      expect(out, bad).not.toContain('did:')
     }
-    s.db.prepare('DELETE FROM meta').run()
-    await s.run(new FakeAnalysisModel(() => okDerived({ anonymizedTranscript: 'P: hi\nI: hello' })))
-    expect(s.derived.has(pid)).toBe(true)
+  })
+
+  it('accepts "what I did: …", continuation lines and several paragraphs per turn (I7)', async () => {
+    const s = setup()
+    const { pid } = s.add('transcript')
+    for (const good of ['P: hi\nI: hello', 'P: what I did: nothing much', 'P: ok\nstray', 'I: first question?\n\nP: one paragraph.\n\nAnother paragraph.\nI: thanks']) {
+      s.db.prepare('DELETE FROM derived').run()
+      s.db.prepare('DELETE FROM meta').run()
+      await s.run(new FakeAnalysisModel(() => okDerived({ anonymizedTranscript: good })))
+      expect(s.derived.get(pid)?.anonymizedTranscript, good).toBe(good)
+    }
+  })
+
+  it('a missing anonymized transcript still leaves the participant for a retry', async () => {
+    const s = setup()
+    const { pid } = s.add('transcript')
+    await s.run(new FakeAnalysisModel(() => okDerived({ anonymizedTranscript: '  ' })))
+    expect(s.derived.has(pid)).toBe(false)
+  })
+
+  it('reports capped when the total cap (less the reserve) stops it', async () => {
+    const s = setup()
+    const owner = s.add('paraphrase').pid
+    s.budget.record(owner, 298, 1_000_000 - 2 * 86_400_000)
+    const m = new FakeAnalysisModel(() => okDerived())
+    expect(await s.run(m)).toEqual({ processed: 0, capped: true })
+    expect(m.calls).toHaveLength(0)
   })
 
   it('logs a skip for a stale result', async () => {
@@ -300,6 +330,12 @@ describe('runSealedAnalysis guards', () => {
 })
 
 describe('AnthropicAnalysisModel', () => {
+  it('times a call out after 10 minutes with one retry (I4)', () => {
+    const m = new AnthropicAnalysisModel({ apiKey: 'k' })
+    expect(m.client.timeout).toBe(600_000)
+    expect(m.client.maxRetries).toBe(1)
+  })
+
   function fakeFetch(stop = 'end_turn', text = '{"themes":[]}') {
     const bodies: Record<string, any>[] = []
     const f = (async (_u: unknown, init?: { body?: unknown }) => {

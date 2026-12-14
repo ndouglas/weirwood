@@ -135,7 +135,7 @@ export function lifecycle(svc: Service): Promise<void> {
   return runLifecycle(svc.clock(), { loop: svc.loop, participants: svc.participants, window: { graceEnds: svc.config.graceEnds } })
 }
 
-export function analyze(svc: Service): Promise<{ processed: number }> {
+export function analyze(svc: Service): Promise<{ processed: number; capped: boolean }> {
   return runSealedAnalysis({
     db: svc.db,
     participants: svc.participants,

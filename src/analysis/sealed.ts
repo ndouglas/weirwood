@@ -9,6 +9,7 @@ import type { AnalysisModel } from './model.js'
 
 export type { Derived }
 
+/** R23: analysis may spend up to the study's $300 total, less CALL_RESERVE_USD. Interviews stop at $270. */
 const TOTAL_CAP_USD = 300
 /** Headroom so one in-flight call can't carry the ledger past the cap (a call is well under this). */
 const CALL_RESERVE_USD = 2
@@ -48,11 +49,16 @@ export const EMPTY_DERIVED: Derived = { coded: false, themes: [], wonderYikes: '
 const strings = (v: unknown): string[] | null =>
   Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]) : null
 
-/** Format and leak checks on an anonymized transcript: `P:`/`I:` lines, no DIDs, handles, URLs or the participant's own DID. */
-function cleanTranscript(t: string, ownDid: string): boolean {
-  if (/did:|https?:\/\/|www\.|@[\w-]+\.[\w-]+/i.test(t)) return false
+/**
+ * Format and leak checks on an anonymized transcript: no DIDs, handles, URLs or the participant's own
+ * DID; each turn's first line starts `P:` or `I:`, and other lines (a turn's later paragraphs) may
+ * follow one. ("what I did: …" is not a DID.)
+ */
+export function cleanTranscript(t: string, ownDid: string): boolean {
+  if (/\bdid:(plc|web):|https?:\/\/|www\.|@[\w-]+\.[\w-]+/i.test(t)) return false
   if (ownDid && t.includes(ownDid)) return false
-  return t.split('\n').every((l) => l.trim() === '' || /^[PI]:/.test(l))
+  const first = t.split('\n').find((l) => l.trim() !== '')
+  return first !== undefined && /^[PI]:/.test(first)
 }
 
 /** Spend after a thrown call: unknown whether the request was sent, so assume it was and bill the input only. */
@@ -61,7 +67,8 @@ const estimateFailedSpend = (turns: Turn[]): number =>
 
 /**
  * Validates model output in code (the schema can't carry limits) and cuts it to the tier. Returns null
- * if the required shape is missing, so the participant is retried rather than stored half-coded.
+ * if the required shape is missing, so the participant is retried rather than stored half-coded. An
+ * anonymized transcript that fails the leak or format checks is dropped: the rest is still stored.
  */
 export function shapeDerived(raw: unknown, tier: Tier, turns: Turn[], ownDid = ''): Derived | null {
   if (typeof raw !== 'object' || raw === null) return null
@@ -95,8 +102,7 @@ export function shapeDerived(raw: unknown, tier: Tier, turns: Turn[], ownDid = '
   }
   if (TRANSCRIPT_TIERS.includes(tier)) {
     if (typeof o.anonymizedTranscript !== 'string' || o.anonymizedTranscript.trim() === '') return null
-    if (!cleanTranscript(o.anonymizedTranscript, ownDid)) return null
-    out.anonymizedTranscript = o.anonymizedTranscript
+    if (cleanTranscript(o.anonymizedTranscript, ownDid)) out.anonymizedTranscript = o.anonymizedTranscript
   }
   return out
 }
@@ -108,10 +114,10 @@ export const analysisAttemptsKey = (pid: string): string => `loop:analysis_attem
  * Does nothing before graceEnds, and stops at the total-cap reserve or when the daily cap is reached.
  * Each participant gets at most 3 attempts (meta `loop:analysis_attempts:<pid>`, cleaned up by discard).
  */
-export async function runSealedAnalysis(deps: SealedDeps): Promise<{ processed: number }> {
+export async function runSealedAnalysis(deps: SealedDeps): Promise<{ processed: number; capped: boolean }> {
   if (deps.now() < deps.graceEnds) {
     log.event('analysis_skipped_grace')
-    return { processed: 0 }
+    return { processed: 0, capped: false }
   }
   const cap = deps.totalUsd ?? TOTAL_CAP_USD
   const todo = deps.participants.listByState({ sections: ['done'] }).filter((p) => p.tier !== null && p.tier !== 'discard' && !deps.derived.has(p.id))
@@ -166,6 +172,9 @@ export async function runSealedAnalysis(deps: SealedDeps): Promise<{ processed: 
         log.event('analysis_skipped', { pid: pidTag(p.id), tier })
         continue
       }
+      if (TRANSCRIPT_TIERS.includes(tier) && d.anonymizedTranscript === undefined) {
+        log.event('analysis_transcript_dropped', { pid: pidTag(p.id), tier })
+      }
       if (deps.derived.put(p.id, d)) {
         processed++
         log.event('analysis_done', {
@@ -183,5 +192,5 @@ export async function runSealedAnalysis(deps: SealedDeps): Promise<{ processed: 
     }
   }
   log.event('analysis_run', { processed, skipped, failed, exhausted, remaining: todo.length - processed, capped })
-  return { processed }
+  return { processed, capped }
 }

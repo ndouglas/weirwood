@@ -39,6 +39,12 @@ const good = JSON.stringify({
 })
 
 describe('AnthropicModel', () => {
+  it('times a call out after 2 minutes with one retry (I4)', () => {
+    const m = new AnthropicModel({ apiKey: 'k' })
+    expect(m.client.timeout).toBe(120_000)
+    expect(m.client.maxRetries).toBe(1)
+  })
+
   it('sends the configured request and parses the sidecar', async () => {
     const { f, bodies } = fakeFetch(() => ({ text: good }))
     const m = new AnthropicModel({ apiKey: 'k', fetch: f })

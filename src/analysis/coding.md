@@ -30,7 +30,7 @@ Up to 6 short statements, each a faithful restatement of one view the participan
 Up to 5 of the participant's most vivid or representative remarks, each a verbatim passage of at least 20 and at most 280 characters copied exactly from a single participant turn, with that turn's `turnId`. Copy character for character, with no ellipses, no edits and no stitching across turns. Never pick text from an interviewer turn, text containing `[struck]`, or text that identifies the participant or others. If nothing qualifies, return fewer or none.
 
 ## anonymizedTranscript (only when the schema asks for it)
-The whole interview, as plain text, one turn per line in order, each line starting `P:` for the participant or `I:` for the interviewer. Keep the meaning and the flow. Anonymize:
+The whole interview, as plain text, one turn after another in order. Start the first line of every turn with `P:` for the participant or `I:` for the interviewer, and never drop that prefix. A turn with several paragraphs may continue on the lines after its first; only a turn's first line carries the prefix. Keep the meaning and the flow. Anonymize:
 - Replace every personal name with a bracketed role, such as [my sister], [a colleague], [the participant].
 - Replace handles, usernames and links with [handle] or [link].
 - Replace specific places (cities, neighborhoods, schools) with a general type, such as [a mid-sized city], [a university].

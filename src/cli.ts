@@ -32,6 +32,7 @@ const MSG = {
   purgeAborted: 'weirwood: could not log in to Bluesky or list the DMs, so none could be left; nothing was changed.\n',
   leaveFailed: 'weirwood: some DMs could not be left (see leaveFailed in the log). Run leave-all --yes-leave-every-dm to retry.\n',
   leaveAllAborted: 'weirwood: could not log in to Bluesky or list the DMs; nothing was left.\n',
+  analysisCapped: 'weirwood: analysis stopped at the spend cap ($300 total less the $2 reserve, or the daily cap); some participants are not coded.\n',
 }
 
 type Command = { name: 'serve' | 'analyze' | 'approve-round' | 'purge' | 'leave-all' } | { name: 'export'; path: string }
@@ -128,9 +129,12 @@ export async function run(argv: string[], env: NodeJS.ProcessEnv = process.env, 
         })
         return 0
       }
-      case 'analyze':
-        await analyze(svc)
-        return 0
+      case 'analyze': {
+        const r = await analyze(svc)
+        if (!r.capped) return 0
+        process.stderr.write(MSG.analysisCapped)
+        return 1
+      }
       case 'approve-round':
         approveRound(svc)
         return 0

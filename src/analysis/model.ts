@@ -64,11 +64,15 @@ function tierNote(tier: Tier): string {
   return parts.join(' ')
 }
 
+/** Analysis runs in its own Job and codes whole transcripts: 10 minutes a call, one retry. */
+export const ANALYSIS_CLIENT = { timeout: 600_000, maxRetries: 1 } as const
+
 export class AnthropicAnalysisModel implements AnalysisModel {
-  private readonly client: Anthropic
+  /** Exposed for tests. */
+  readonly client: Anthropic
 
   constructor(opts: { apiKey: string; fetch?: typeof fetch; baseURL?: string }) {
-    this.client = new Anthropic({ apiKey: opts.apiKey, fetch: opts.fetch, baseURL: opts.baseURL })
+    this.client = new Anthropic({ apiKey: opts.apiKey, fetch: opts.fetch, baseURL: opts.baseURL, ...ANALYSIS_CLIENT })
   }
 
   async code(turns: Turn[], tier: Tier): Promise<CodeResult> {

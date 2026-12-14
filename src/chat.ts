@@ -1,4 +1,4 @@
-import { AtpAgent } from '@atproto/api'
+import { AtpAgent, RichText } from '@atproto/api'
 
 export type ChatEvent =
   | { kind: 'message'; convoId: string; senderDid: string; messageId: string; text: string; sentAt: Date }
@@ -108,6 +108,17 @@ export function splitGraphemes(text: string, max = 1000): string[] {
 
 const CHAT_PROXY_DID = 'did:web:api.bsky.chat'
 
+/**
+ * The message with link facets (UTF-8 byte offsets) for any URL in it, so links are tappable. No
+ * network: mentions are not resolved (the bot never mentions anyone).
+ */
+export function withFacets(text: string): { text: string; facets?: RichText['facets'] } {
+  const rt = new RichText({ text })
+  rt.detectFacetsWithoutResolution()
+  const facets = rt.facets?.filter((f) => f.features.every((x) => x.$type === 'app.bsky.richtext.facet#link'))
+  return facets && facets.length ? { text: rt.text, facets } : { text: rt.text }
+}
+
 export interface BskyChatOpts {
   service?: string
   identifier: string
@@ -212,7 +223,7 @@ export class BskyChat implements Chat {
     const { api } = this.chat()
     for (const part of splitGraphemes(text, 1000)) {
       if (part.trim() === '') continue
-      await this.wrap('send_failed', () => api.sendMessage({ convoId, message: { text: part } }))
+      await this.wrap('send_failed', () => api.sendMessage({ convoId, message: withFacets(part) }))
     }
   }
 

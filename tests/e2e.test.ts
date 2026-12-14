@@ -222,7 +222,7 @@ describe('end to end', () => {
       // Past GRACE_ENDS (R20): the lifecycle leaves a done participant alone, and analysis runs.
       now = config.graceEnds.getTime() + HOUR
       await lifecycle(svc)
-      expect(await analyze(svc)).toEqual({ processed: 1 })
+      expect(await analyze(svc)).toEqual({ processed: 1, capped: false })
       const seen = analysisModel.calls[0]!.turns.map((t) => t.text).join('\n')
       expect(seen).toContain(KEEP)
       expect(seen).not.toContain(STRUCK) // redacted in participant and interviewer turns (R16)
@@ -395,6 +395,27 @@ describe('cli', () => {
       expect(existsSync(join(dir, 'weirwood.sqlite'))).toBe(false)
       chat.failLogin = true
       expect(await run(['leave-all', LEAVE_ALL_FLAG], env(dir), { chat })).toBe(1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('analyze exits 1 with a fixed line when the spend cap stops it (R23)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weirwood-cli-cap-'))
+    try {
+      const e = env(dir)
+      const svc = wire(loadConfig(e), { chat: new FakeChat() })
+      const p = svc.participants.create('did:plc:x', 'convo-x', T0)
+      svc.transcript.append(p.id, 'participant', 'hello', 'warmup', T0)
+      svc.participants.setSection(p.id, 'done')
+      svc.participants.setTier(p.id, 'paraphrase', false)
+      svc.budget.record(p.id, 298, T0)
+      svc.db.close()
+      const later = new Date(T0 + 12 * DAY).getTime()
+      const analysisModel = new FakeAnalysisModel(() => ({ status: 'refused', usage: null }))
+      expect(await run(['analyze'], e, { chat: new FakeChat(), clock: () => later, analysisModel })).toBe(1)
+      expect(out).toContain('analysis stopped at the spend cap')
+      expect(analysisModel.calls).toHaveLength(0)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

@@ -40,7 +40,8 @@ export const TIER_SUMMARY: Record<Tier, string> = {
     "Anonymous quotes, approved first: before the report I'll DM you any quote we'd like to use, and only the ones you approve run. Your ideas may also be paraphrased.",
   transcript:
     "Anonymized transcript: I'll DM you the anonymized version to review first. It's published only if you approve it, and you can cut more. Any quotes are still sent to you to approve first, and paraphrase comes with it.",
-  idgaf: 'Whatever you want: anything you said may be used.',
+  idgaf:
+    "Whatever you want: anything you said may be used, including your transcript, and you can choose to be credited by handle. You'll still see quotes and the transcript to approve before anything runs.",
 }
 
 export const COPY = {
@@ -93,7 +94,7 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
 
   /** Sent once to everyone still in the study when it closes (after the strike prompt, or with the consent link). */
   wrappingUp:
-    "A heads-up: the study has stopped taking interviews, so we're wrapping up for good. Nothing you've said can be used until you choose what may be, and if you haven't chosen in about three days, everything you told me is deleted automatically. The choice page, where you pick what may be used or \"Discard everything\", comes right after the cut-anything step, so if that's still ahead of you, it's coming; if you've already got the link, it works until then.",
+    "A heads-up: the study has stopped taking interviews, so we're wrapping up. Nothing you've said can be used until you choose, and if you haven't chosen within about three days, everything is deleted automatically. If you haven't had your choice link yet, it comes right after the cut-anything step.",
 
   /** Farewell for everyone still undecided when the study's closing period runs out. */
   unconsentedDiscarded:

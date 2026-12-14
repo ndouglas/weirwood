@@ -66,7 +66,7 @@ export type LifecycleOps = {
 
 export const TICK_MS = 5000
 /** Participant turns per hour (§9); more waits in `inbound` until the hour rolls. */
-export const TURNS_PER_HOUR = 30
+export const TURNS_PER_HOUR = 45
 /** Joined text per turn; later messages wait for the next turn. At least one message is always taken. */
 export const MAX_TURN_GRAPHEMES = 4000
 const HOUR_MS = 60 * 60 * 1000

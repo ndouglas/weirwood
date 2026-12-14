@@ -5,7 +5,7 @@ import { FakeChat, type ChatEvent } from '../src/chat.js'
 import type { Keyring } from '../src/crypto.js'
 import { Engine } from '../src/engine.js'
 import { COPY } from '../src/guide/copy.js'
-import { Loop, type LoopEngine } from '../src/loop.js'
+import { Loop, TURNS_PER_HOUR, type LoopEngine } from '../src/loop.js'
 import { FakeModel, type TurnRequest } from '../src/model.js'
 import { Metrics } from '../src/metrics.js'
 import { Outbox } from '../src/store/outbox.js'
@@ -404,16 +404,16 @@ describe('Loop: turns (Review Focus 2)', () => {
     expect(w.db.prepare('SELECT lease_until FROM inbound WHERE processed_at IS NULL').get()).toEqual({ lease_until: null })
   })
 
-  it('the 31st message in an hour is not processed until the hour rolls', async () => {
+  it('one message past the hourly cap is not processed until the hour rolls', async () => {
     const w = world()
     await ready(w)
     const { pid, convo } = await join(w, 1)
     const calls0 = w.model.requests.length
-    for (let i = 0; i < 31; i++) {
+    for (let i = 0; i < TURNS_PER_HOUR + 1; i++) {
       w.chat.queueEvents([w.message(convo, 'did:plc:p1', `message ${i}`)])
       await w.loop.tick(T0 + (i + 1) * MIN)
     }
-    expect(w.model.requests.length - calls0).toBe(30)
+    expect(w.model.requests.length - calls0).toBe(TURNS_PER_HOUR)
     const pending = () => (w.db.prepare('SELECT COUNT(*) AS n FROM inbound WHERE participant_id = ? AND processed_at IS NULL').get(pid) as { n: number }).n
     expect(pending()).toBe(1)
     await w.loop.tick(T0 + 60 * MIN)
@@ -421,8 +421,8 @@ describe('Loop: turns (Review Focus 2)', () => {
     expect(logged('rate_limited')).toBe(1) // a transition, not every tick
     await w.loop.tick(T0 + 61 * MIN + 1)
     expect(pending()).toBe(0)
-    expect(w.model.requests.length - calls0).toBe(31)
-    expect(w.sentTo(convo).at(-1)).toBe(`reply ${calls0 + 31}`)
+    expect(w.model.requests.length - calls0).toBe(TURNS_PER_HOUR + 1)
+    expect(w.sentTo(convo).at(-1)).toBe(`reply ${calls0 + TURNS_PER_HOUR + 1}`)
   })
 
   it('loop guard: a repeating pair pauses the participant until a different message arrives', async () => {

@@ -179,7 +179,7 @@ Nathan therefore reads raw words only from tier 5 and 6 participants, and only a
 - **Total budget:** $300 for the run (Nathan, 2026-12-13). The service closes to new interviews at 85% and lets interviews already under way finish.
 - **Daily cap:** $100 (Nathan, 2026-12-13); responses will bunch up around the announcement. Past it, new turns wait until the next day and the bot sends a polite "back tomorrow".
 - **Per-participant ceiling:** about $10 for a human and $4 for an agent. At 60% the interviewer is told, through a mid-conversation system message, to start wrapping up. At the ceiling, code moves the participant on to strike-that and consent. Nobody gets cut off without the consent step.
-- **Rate limits:** at most about 30 turns an hour per participant. Inbound text is already bounded by the DM length limit. Replies that arrive while a turn is in flight are batched into one turn.
+- **Rate limits:** at most about 45 turns an hour per participant. Inbound text is already bounded by the DM length limit. Replies that arrive while a turn is in flight are batched into one turn.
 - **Concurrency:** at most about 20 interviews active at once. Others get a "you're in the queue" DM with their place in line and start when a slot frees. Launch day is when the queue matters most. A participant idle for 48 hours gives up their slot and resumes from where they left off when one frees.
 - **Sybil and abuse gate:** the account must be at least 30 days old with some posting history. That stops throwaway accounts from using the bot as free Claude. One interview per account.
 - **Staying on topic:** the interviewer keeps to the study, and a request for general help gets a friendly redirect. The per-participant ceiling bounds the worst case.

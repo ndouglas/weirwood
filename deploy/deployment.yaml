@@ -41,7 +41,7 @@ spec:
         - name: weirwood
           image: ghcr.io/ndouglas/weirwood:1-0000000000000000000000000000000000000000 # {"$imagepolicy": "flux-system:weirwood"}
           imagePullPolicy: IfNotPresent
-          args: ["serve"]
+          command: ["node", "dist/cli.js", "serve"]
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000
@@ -51,7 +51,7 @@ spec:
             capabilities: { drop: ["ALL"] }
           ports:
             - { name: http, containerPort: 3000 }
-            # Prometheus only. The route and Ingress never point here.
+            # Prometheus only. The HTTPRoute never points here.
             - { name: metrics, containerPort: 9464 }
           envFrom:
             - configMapRef: { name: weirwood-config }

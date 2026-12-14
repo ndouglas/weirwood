@@ -8,5 +8,5 @@ spec:
   selector: { app: weirwood }
   ports:
     - { name: http, port: 80, targetPort: http }
-    # Cluster-internal, for the ServiceMonitor only. Never referenced by the ingress.
+    # Cluster-internal, for the ServiceMonitor only. Never referenced by the HTTPRoute.
     - { name: metrics, port: 9464, targetPort: metrics }

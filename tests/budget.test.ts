@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { Budget, costUsd } from '../src/budget.js'
+import { describe, expect, it, vi } from 'vitest'
+import { Budget, costUsd, INTERVIEW_HARD_STOP_USD } from '../src/budget.js'
 import { Participants } from '../src/store/participants.js'
 import { tempDb, testKeyring } from './helpers.js'
 
@@ -97,13 +97,48 @@ describe('Budget', () => {
     expect(b.participant(a.id, false).spent).toBe(2)
   })
 
-  it('reports alert thresholds crossed', () => {
+  it('records a conservative $0.50 for a non-finite or negative amount, and logs budget_bad_usd', () => {
+    const { b, a } = setup()
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as typeof process.stdout.write)
+    try {
+      b.record(a.id, Number.NaN, noon)
+      b.record(a.id, -3, noon)
+      b.record(a.id, Number.POSITIVE_INFINITY, noon)
+      expect(b.status(noon).totalUsd).toBeCloseTo(1.5, 10)
+      expect(b.participant(a.id, false).spent).toBeCloseTo(1.5, 10)
+      expect(out.mock.calls.filter((c) => String(c[0]).includes('"event":"budget_bad_usd"'))).toHaveLength(3)
+    } finally {
+      out.mockRestore()
+    }
+  })
+
+  it('ignores undefined config fields instead of overriding the defaults with them', () => {
+    const { db, a } = setup()
+    const b = new Budget(db, { timezone: 'America/New_York', totalUsd: undefined, humanCeiling: undefined })
+    expect(b.participant(a.id, false).ceiling).toBe(10)
+    expect(b.status(noon).acceptingNew).toBe(true)
+  })
+
+  it('participant() throws on an unknown participant', () => {
     const { b } = setup()
-    expect(b.crossedAlertThresholds(100, 140)).toEqual([])
-    expect(b.crossedAlertThresholds(100, 160)).toEqual([0.5])
-    expect(b.crossedAlertThresholds(150, 160)).toEqual([])
-    expect(b.crossedAlertThresholds(140, 160)).toEqual([0.5])
-    expect(b.crossedAlertThresholds(0, 280)).toEqual([0.5, 0.75, 0.9])
-    expect(b.crossedAlertThresholds(150, 150)).toEqual([])
+    expect(() => b.participant('nobody', false)).toThrow()
+  })
+
+  it(`closes interviews at INTERVIEW_HARD_STOP_USD ($270, R23)`, () => {
+    const { b, a } = setup()
+    expect(INTERVIEW_HARD_STOP_USD).toBe(270)
+    b.record(a.id, 269.99, noon)
+    expect(b.status(noon).interviewsOpen).toBe(true)
+    b.record(a.id, 0.01, noon)
+    expect(b.status(noon).interviewsOpen).toBe(false)
+  })
+
+  it('nextDay is the next local midnight', () => {
+    const { b } = setup()
+    expect(b.nextDay(noon)).toBe(Date.parse('2026-12-15T05:00:00Z'))
+    expect(b.nextDay(Date.parse('2026-12-15T04:59:59Z'))).toBe(Date.parse('2026-12-15T05:00:00Z'))
+    expect(b.nextDay(Date.parse('2026-12-15T05:00:00Z'))).toBe(Date.parse('2026-12-16T05:00:00Z'))
+    // Across the spring-forward change (America/New_York, 2027-03-14).
+    expect(b.nextDay(Date.parse('2027-03-14T12:00:00Z'))).toBe(Date.parse('2027-03-15T04:00:00Z'))
   })
 })

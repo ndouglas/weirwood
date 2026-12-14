@@ -73,8 +73,29 @@ const STOP_WINDOW_MS = 10 * 60 * 1000
  */
 export const STRIKE_MAX_CALLS = 12
 const STRUCK = '[struck]'
+/**
+ * A model reply longer than this is cut at a sentence boundary before it is stored or sent (§9: a cap
+ * on reply length, so another bot can't be fed walls of text). About one DM and a bit.
+ */
+export const REPLY_MAX_GRAPHEMES = 1200
 /** Whole-message command form: trimmed, lowercased, trailing punctuation dropped ("Stop." is stop). */
-const normalize = (text: string): string => text.trim().toLowerCase().replace(/[\s\p{P}]+$/u, '')
+export const normalize = (text: string): string => text.trim().toLowerCase().replace(/[\s\p{P}]+$/u, '')
+
+/**
+ * `reply` cut to at most REPLY_MAX_GRAPHEMES: after the last sentence end that fits, else at the last
+ * word with an ellipsis, else hard.
+ */
+export function capReply(reply: string, max = REPLY_MAX_GRAPHEMES): string {
+  const g = [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(reply)].map((x) => x.segment)
+  if (g.length <= max) return reply
+  const head = g.slice(0, max).join('')
+  let end = -1
+  for (const m of head.matchAll(/[.!?…]["'”’)\]]*(?=\s|$)/gu)) end = m.index + m[0].length
+  if (end > 0) return head.slice(0, end)
+  const word = g.slice(0, max - 1).join('')
+  const at = word.search(/\s+\S*$/u)
+  return (at > 0 ? word.slice(0, at) : word) + '…'
+}
 const YES = new Set(['yes', 'y', 'yep', 'yeah', 'yup', 'sure', 'ok', 'okay', 'do it', 'please'])
 const NO = new Set(['no', 'n', 'nope', 'not that'])
 /** An answer to the strike confirmation, tolerant of punctuation, emoji and "yes, …"; null if neither. */
@@ -105,6 +126,8 @@ export class Engine {
     const p = this.d.participants.get(pid)
     const none: Effects = { now, turns: [], outbound: [] }
     if ((p.section !== 'awaiting_intake' && p.section !== 'warmup') || this.d.transcript.all(pid).length > 0) return none
+    // R23: no first turn once interviews are closed (the loop tells them and discards: acceptingNew closed first).
+    if (!this.d.budget.status(now).interviewsOpen) return none
     if (!this.d.budget.status(now).dailyOpen) return { ...none, deferred: true, outbound: [{ text: COPY.backTomorrow }] }
     const turns: NewTurn[] = [{ role: 'system', text: this.brief('warmup', p), section: 'warmup' }]
     const r = await this.call([], turns, 'warmup', now)
@@ -163,8 +186,10 @@ export class Engine {
     const history = this.d.transcript.all(p.id)
     const turns: NewTurn[] = [{ role: 'participant', text, section: s }]
     const bud = this.d.budget.participant(p.id, p.isAgent)
-    if (bud.atCeiling) return toStrike(s, text, now)
-    if (!this.d.budget.status(now).dailyOpen) return this.deferred(now)
+    const status = this.d.budget.status(now)
+    // At the participant's ceiling, or (R23) the study's interview hard stop: straight to strike, code-sent.
+    if (bud.atCeiling || !status.interviewsOpen) return toStrike(s, text, now)
+    if (!status.dailyOpen) return this.deferred(now)
     if (this.briefDue(history, s)) turns.push({ role: 'system', text: this.brief(s, p), section: s })
     if (bud.shouldWrapUp && !history.some((t) => t.role === 'system' && t.text === COPY.wrapUp)) turns.push({ role: 'system', text: COPY.wrapUp, section: s })
     if (skip) turns.push({ role: 'system', text: COPY.skipNote, section: s })
@@ -217,8 +242,10 @@ export class Engine {
     const history = this.d.transcript.all(p.id)
     const fixed = new Set<string>([COPY.strikePrompt, COPY.strikeDone, COPY.strikeAgain])
     const calls = history.filter((t) => t.section === 'strike' && t.role === 'interviewer' && !fixed.has(t.text)).length
-    if (calls >= STRIKE_MAX_CALLS) return toConsent([{ text: COPY.strikeLimit }])
-    if (!this.d.budget.status(now).dailyOpen) return this.deferred(now)
+    const status = this.d.budget.status(now)
+    // R23: past the interview hard stop, strike makes no model calls either: on to consent.
+    if (calls >= STRIKE_MAX_CALLS || !status.interviewsOpen) return toConsent([{ text: COPY.strikeLimit }])
+    if (!status.dailyOpen) return this.deferred(now)
     const turns: NewTurn[] = [{ role: 'participant', text, section: 'strike' }]
     if (this.briefDue(history, 'strike')) turns.push({ role: 'system', text: this.brief('strike', p), section: 'strike' })
     const r = await this.call(history, turns, 'strike', now)
@@ -247,7 +274,7 @@ export class Engine {
     const res = await this.d.model.turn({ history: [...history, ...provisional(turns, now)], section })
     const sc: Record<string, unknown> = typeof res.sidecar === 'object' && res.sidecar !== null ? (res.sidecar as Record<string, unknown>) : {}
     return {
-      reply: typeof res.reply === 'string' && res.reply.trim() ? res.reply : COPY.modelGlitch,
+      reply: typeof res.reply === 'string' && res.reply.trim() ? capReply(res.reply) : COPY.modelGlitch,
       sectionDone: sc.sectionDone === true,
       captured: sc.captured,
       strikeSpans: sc.strikeSpans,

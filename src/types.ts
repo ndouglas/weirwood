@@ -22,7 +22,6 @@ export type EventName =
   | 'turn_sent'
   | 'turn_failed'
   | 'inbound_received'
-  | 'model_call'
   | 'chat_error'
   | 'discarded'
   | 'scrub_incomplete'
@@ -62,6 +61,12 @@ export type EventName =
   | 'serve_refused'
   | 'db_missing'
   | 'analysis_skipped_grace'
+  | 'budget_bad_usd'
+  | 'inbound_skipped'
+  | 'turn_abandoned'
+  | 'reexport_flagged'
+  | 'analysis_transcript_dropped'
+  | 'turn_deferred'
 
 export type CapturedFields = {
   pDoom?: number | 'declined'

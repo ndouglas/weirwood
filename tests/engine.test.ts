@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { Budget } from '../src/budget.js'
-import { Engine, STRIKE_MAX_CALLS, type Effects } from '../src/engine.js'
+import { Budget, INTERVIEW_HARD_STOP_USD } from '../src/budget.js'
+import { capReply, Engine, REPLY_MAX_GRAPHEMES, STRIKE_MAX_CALLS, type Effects } from '../src/engine.js'
 import { excerpt, graphemes, splitForDm } from '../src/engine/text.js'
 import { COPY } from '../src/guide/copy.js'
 import { CARDS } from '../src/guide/deck.js'
@@ -176,7 +176,10 @@ describe('Engine: sections', () => {
   })
 
   it('splits long replies into DM-sized messages', async () => {
-    const long = Array.from({ length: 60 }, (_, i) => `Sentence number ${i} is here to make this reply long.`).join(' ')
+    // Over one DM, under REPLY_MAX_GRAPHEMES.
+    const long = Array.from({ length: 22 }, (_, i) => `Sentence number ${i} is here to make this reply long.`).join(' ')
+    expect(graphemes(long)).toBeGreaterThan(1000)
+    expect(graphemes(long)).toBeLessThanOrEqual(REPLY_MAX_GRAPHEMES)
     const s = setup({ script: () => ({ reply: long, sidecar: { sectionDone: false, captured: {} } }) })
     const e = await s.begin()
     expect(e.outbound.length).toBeGreaterThan(1)
@@ -292,6 +295,81 @@ describe('Engine: budget', () => {
     expect(s.outbox.unsent(s.pid).map((r) => r.item)).toEqual([{ text: 'reply 1' }, { text: COPY.backTomorrow }])
     const unprocessed = s.db.prepare('SELECT COUNT(*) AS n FROM inbound WHERE processed_at IS NULL').get() as { n: number }
     expect(unprocessed.n).toBe(2)
+  })
+})
+
+describe('Engine: R23 interview hard stop ($270)', () => {
+  const spendTo = (s: ReturnType<typeof setup>, usd: number) => s.db.prepare('UPDATE ledger SET usd = ?').run(usd)
+
+  it('a pre-strike participant is force-struck with the code-sent strike prompt, no model call', async () => {
+    const s = setup()
+    await s.begin()
+    spendTo(s, INTERVIEW_HARD_STOP_USD)
+    const n = s.model.requests.length
+    const e = await s.say('another thought')
+    expect(s.model.requests).toHaveLength(n)
+    expect(s.section()).toBe('strike')
+    expect(e.outbound).toEqual([{ text: COPY.strikePrompt }])
+  })
+
+  it('in strike, a new request goes to consent through the strikeLimit path, no model call', async () => {
+    const s = setup()
+    await s.begin()
+    s.participants.setSection(s.pid, 'strike')
+    spendTo(s, INTERVIEW_HARD_STOP_USD + 1)
+    const n = s.model.requests.length
+    const e = await s.say('cut the bit about my job')
+    expect(s.model.requests).toHaveLength(n)
+    expect(e.outbound).toEqual([{ text: COPY.strikeLimit }, { link: 'consent' }])
+    expect(s.section()).toBe('awaiting_consent')
+  })
+
+  it('a pending strike confirmation is still answered in code', async () => {
+    const s = setup({
+      script: (req) =>
+        req.section === 'strike'
+          ? { reply: 'found it', sidecar: { sectionDone: false, captured: {}, strikeSpans: [{ turnId: -1, quote: 'Alice is a fraud' }] } }
+          : { reply: 'r', sidecar: { sectionDone: false, captured: {} } },
+    })
+    await s.begin()
+    s.participants.setSection(s.pid, 'strike')
+    await s.say('my boss Alice is a fraud')
+    spendTo(s, INTERVIEW_HARD_STOP_USD)
+    const n = s.model.requests.length
+    const e = await s.say('yes')
+    expect(s.model.requests).toHaveLength(n)
+    expect(e.struck).toBe(true)
+    expect(texts(e)).toEqual([COPY.strikeDone])
+  })
+
+  it('begin makes no model call once interviews are closed', async () => {
+    const s = setup()
+    spendTo(s, 0)
+    s.budget.record(s.pid, INTERVIEW_HARD_STOP_USD, T0)
+    const e = await s.begin()
+    expect(s.model.requests).toHaveLength(0)
+    expect(e.outbound).toEqual([])
+  })
+})
+
+describe('Engine: reply length cap', () => {
+  it(`cuts a reply over REPLY_MAX_GRAPHEMES at a sentence boundary before storing and sending`, async () => {
+    const sentence = 'This is a sentence of moderate length that keeps going. '
+    const long = sentence.repeat(Math.ceil((REPLY_MAX_GRAPHEMES * 2) / sentence.length))
+    const s = setup({ script: () => ({ reply: long, sidecar: { sectionDone: false, captured: {} } }) })
+    const e = await s.begin()
+    const stored = s.transcript.all(s.pid).filter((t) => t.role === 'interviewer')[0]!.text
+    expect(graphemes(stored)).toBeLessThanOrEqual(REPLY_MAX_GRAPHEMES)
+    expect(stored.endsWith('keeps going.')).toBe(true)
+    expect(texts(e).join(' ').length).toBeLessThanOrEqual(REPLY_MAX_GRAPHEMES)
+  })
+
+  it('leaves a reply at or under the cap alone, and cuts at a word with an ellipsis when there is no sentence end', async () => {
+    expect(capReply('short. reply')).toBe('short. reply')
+    const words = 'word '.repeat(REPLY_MAX_GRAPHEMES)
+    const cut = capReply(words)
+    expect(graphemes(cut)).toBeLessThanOrEqual(REPLY_MAX_GRAPHEMES)
+    expect(cut.endsWith('word…')).toBe(true)
   })
 })
 

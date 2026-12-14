@@ -29,6 +29,8 @@ export type ArrivalDeps = {
   copy: { aboutUrl: string; deleteBy: string }
   metrics?: { started(): void }
   linkFor: (pid: string, kind: Extract<Outbound, { link: string }>['link']) => string
+  /** True while new interviews are paused by hand; people already in an interview are unaffected. */
+  paused?: () => boolean
 }
 
 class PersistFailed extends Error {}
@@ -36,14 +38,14 @@ class PersistFailed extends Error {}
 /**
  * Chat events → inbound rows and new participants. The DB is checked before anything else (R18): a
  * known sender's message is persisted; a level-triggered begin for a known participant is only
- * accepted. Unknown senders are checked in order: one-to-one convo, window open, budget accepting
+ * accepted. Unknown senders are checked in order: one-to-one convo, window open, not paused by hand, budget accepting
  * new interviews, account gate. Refused: the refusal copy, sent directly, then leave the convo, and
  * nothing is stored. The convo is remembered in memory (a keyed hash, for REFUSED_TTL_MS) so a failed
  * leave is retried without answering again. Accepted: create the participant, queue the welcome and
  * the intake link, accept.
  */
 export class Arrivals {
-  private readonly refused = new Map<string, { until: number; left: boolean }>()
+  private readonly refused = new Map<string, { until: number; left: boolean; paused?: boolean }>()
   /** Consecutive persist failures per message (keyed hash of the message id, in memory). */
   private readonly persistFailures = new Map<string, number>()
 
@@ -51,7 +53,9 @@ export class Arrivals {
 
   /** Handle one page of events. False if a message couldn't be persisted: the caller keeps its cursor. */
   async handle(events: ChatEvent[], now: number, pass: Pass): Promise<boolean> {
-    for (const [k, v] of this.refused) if (v.until <= now) this.refused.delete(k)
+    // A "paused" refusal is forgotten as soon as the pause lifts, so a retry then is welcomed.
+    const paused = this.d.paused?.() ?? false
+    for (const [k, v] of this.refused) if (v.until <= now || (v.paused && !paused)) this.refused.delete(k)
     for (const e of events) {
       if (e.kind !== 'message') continue
       try {
@@ -167,6 +171,7 @@ export class Arrivals {
     const { opens, closes } = this.d.window
     let refusal: string | null = null
     if (now < opens.getTime()) refusal = COPY.notOpenYet
+    else if (this.d.paused?.()) refusal = COPY.paused
     else if (now >= closes.getTime() || !this.d.budget.status(now).acceptingNew) refusal = COPY.closed
     // A profile failure is transient: no answer now; the request re-surfaces and is retried.
     else if (gate(await this.d.chat.profile(did), now) !== 'ok') refusal = COPY.gateRefused
@@ -176,8 +181,8 @@ export class Arrivals {
       const left = await this.bestEffort(() => this.d.chat.leave(convoId))
       // "Not open yet" is forgotten when the window opens, so a retry then is welcomed.
       const until = refusal === COPY.notOpenYet ? Math.min(now + REFUSED_TTL_MS, opens.getTime()) : now + REFUSED_TTL_MS
-      this.refused.set(this.refusedKey(convoId), { until, left })
-      log.event(refusal === COPY.gateRefused ? 'refused_gate' : 'refused_closed')
+      this.refused.set(this.refusedKey(convoId), { until, left, paused: refusal === COPY.paused })
+      log.event(refusal === COPY.gateRefused ? 'refused_gate' : refusal === COPY.paused ? 'refused_paused' : 'refused_closed')
       return
     }
     let pid: string

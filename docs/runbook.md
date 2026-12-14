@@ -168,6 +168,26 @@ During the window, watch `active_interviews`, `queued_interviews`, `spend_usd_to
 close on their own at 85% of the budget ($255); at $270 interviews make no more model calls (R23). Alerts fire at $150,
 $225, $270 total and $100 in a day, and when the DM loop stalls for over 10 minutes (`WeirwoodLoopStalled`).
 
+### Emergency brake: pause new interviews
+
+If the wrong crowd arrives (a hostile quote-post, a flood of bad-faith DMs), stop new interviews without touching anyone
+already in one:
+
+```sh
+kubectl -n $NS exec deploy/weirwood -c weirwood -- touch /data/PAUSE_NEW   # pause
+kubectl -n $NS exec deploy/weirwood -c weirwood -- rm /data/PAUSE_NEW      # resume
+```
+
+It takes effect on the next DM (no restart; the file lives on the volume, so it survives restarts too). While paused,
+a new sender gets `COPY.paused` ("paused for a little while, DM me again later"), nothing is stored, and the
+`refused_paused` event is logged; `intake_paused` in `/metrics` is 1. Anyone already in an interview, or already past
+intake and waiting in the queue, carries on. A refused sender who writes again after the pause lifts is welcomed.
+
+Faster still, and needing no cluster access: from the bot account in the Bluesky app, block the worst accounts (or
+subscribe the bot to a behaviour-based block list; blocked accounts can't DM it at all), or set "Allow new messages
+from" to "No one". Prefer block lists aimed at harassment over ones aimed at opinions about AI: those would remove the
+"yikes" end of the sample. Scaling to 0 stops everything, good-faith interviews included; use it only as a last resort.
+
 ## 6. Close
 
 Wait until **`GRACE_ENDS` + 3 days + 1 hour**. Serve's hourly lifecycle pass is what discards participants who never chose a

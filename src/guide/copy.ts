@@ -84,6 +84,9 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
   closed:
     `Thanks for stopping by! This study isn't starting new interviews any more, so I can't take you through it. Watch ${NATHAN} for the report. Nothing about you has been stored.`,
 
+  paused:
+    `Thanks for stopping by! The study has paused new interviews for a little while, so I can't start one just now. Please DM me again later, and watch ${NATHAN} for when it's back. Nothing about you has been stored.`,
+
   notOpenYet:
     `Thanks for coming by early! The study isn't open yet, so I can't start an interview just now. Watch ${NATHAN} for when it opens, then DM me again. Nothing about you has been stored.`,
 

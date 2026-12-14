@@ -23,7 +23,7 @@ const OLD = { createdAt: new Date(T0 - 400 * DAY), postsCount: 100 }
 
 type World = ReturnType<typeof world>
 
-function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; wrap?: (e: Engine) => LoopEngine } = {}) {
+function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; wrap?: (e: Engine) => LoopEngine; paused?: () => boolean } = {}) {
   const db = opts.db ?? tempDb()
   const keys = opts.keys ?? testKeyring()
   const chat = opts.chat ?? new FakeChat()
@@ -45,6 +45,7 @@ function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; 
     keys,
     window: WINDOW,
     metrics,
+    paused: opts.paused,
     copy: { aboutUrl: 'https://w.test/about', deleteBy: 'June 30, 2027' },
     linkFor: (pid, kind) => {
       links.push({ pid, kind })
@@ -252,6 +253,39 @@ describe('Loop: arrivals', () => {
     expect(cursor()).toBe('after')
     expect(logged('inbound_skipped')).toBe(1)
     expect(w.sentTo(b.convo).at(-1)).toMatch(/^reply \d+$/)
+  })
+
+  it('while paused, a new sender is told politely and nothing is stored; a retry after the pause lifts is welcomed', async () => {
+    let paused = true
+    const w = world({ paused: () => paused })
+    await ready(w)
+    w.chat.setProfile('did:plc:new', OLD)
+    w.chat.queueEvents([w.message('c-n', 'did:plc:new', 'hi')])
+    await w.loop.tick(T0)
+    expect(w.sentTo('c-n')).toEqual([COPY.paused])
+    expect(w.count('participants')).toBe(0)
+    expect(logged('refused_paused')).toBe(1)
+    w.chat.queueEvents([w.message('c-n', 'did:plc:new', 'again?')])
+    await w.loop.tick(T0 + MIN)
+    expect(w.sentTo('c-n')).toEqual([COPY.paused]) // still paused: not answered twice
+    paused = false
+    w.chat.queueEvents([w.message('c-n', 'did:plc:new', 'now?')])
+    await w.loop.tick(T0 + 2 * MIN)
+    expect(w.participants.byDid('did:plc:new')).not.toBeNull()
+    expect(w.sentTo('c-n')[1]).toBe(COPY.welcome({ aboutUrl: 'https://w.test/about', deleteBy: 'June 30, 2027' }))
+  })
+
+  it('a pause does not touch someone already in an interview', async () => {
+    let paused = false
+    const w = world({ paused: () => paused })
+    await ready(w)
+    const { convo } = await join(w, 1)
+    paused = true
+    const before = w.sentTo(convo).length
+    w.chat.queueEvents([w.message(convo, 'did:plc:p1', 'still here')])
+    await w.loop.tick(T0 + 5 * MIN)
+    expect(w.sentTo(convo).length).toBe(before + 1)
+    expect(w.sentTo(convo).at(-1)).toMatch(/^reply \d+$/)
   })
 
   it('(I9) a "not open yet" refusal is forgotten when the window opens', async () => {

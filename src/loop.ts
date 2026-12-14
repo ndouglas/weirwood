@@ -48,6 +48,8 @@ export type LoopDeps = {
   clock?: () => number
   /** Counters for /metrics (Task 11). */
   metrics?: MetricsSink
+  /** True while new interviews are paused by hand (the PAUSE_NEW file): new senders are refused politely. */
+  paused?: () => boolean
 }
 
 /** What the lifecycle may do, handed out only inside the Loop's serial chain (see Loop.exclusive). */

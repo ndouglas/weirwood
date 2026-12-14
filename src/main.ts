@@ -11,6 +11,8 @@
 // Never logs content; process-level crash handlers reduce errors to class and code.
 
 import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { AddressInfo } from 'node:net'
 import { serve as listen, type ServerType } from '@hono/node-server'
 import type Database from 'better-sqlite3'
@@ -94,7 +96,11 @@ export function wire(config: Config, o: Overrides = {}, opts: { mustExist?: bool
   const derived = new DerivedStore(db, participants, keys)
   const budget = new Budget(db, { timezone: config.timezone })
   const tokens = new Tokens(db)
-  const metrics = new Metrics(db, budget)
+  // Hand-operated brake: while this file exists next to the database, new senders are refused politely
+  // (people already in an interview carry on). Checked on every arrival, so it needs no restart.
+  const pauseFile = join(dirname(config.dbPath), 'PAUSE_NEW')
+  const paused = () => existsSync(pauseFile)
+  const metrics = new Metrics(db, budget, paused)
   const model = o.model ?? new AnthropicModel({ apiKey: config.anthropicApiKey })
   const engine = new Engine({ db, participants, transcript, budget, model, keys, publishedAt: config.publishedAt })
   const window = { opens: config.windowOpens, closes: config.windowCloses, graceEnds: config.graceEnds }
@@ -110,6 +116,7 @@ export function wire(config: Config, o: Overrides = {}, opts: { mustExist?: bool
     linkFor: makeLinkFor(tokens, config.publicUrl, clock),
     clock,
     metrics,
+    paused,
   })
   const app = buildApp({
     db,

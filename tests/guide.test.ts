@@ -198,7 +198,7 @@ describe('copy', () => {
       'edgyReminder', 'strikePrompt', 'backTomorrow', 'closed', 'gateRefused', 'agentNeedsOperator', 'wrapUp',
       'linkExpired', 'changeAfterPublish', 'approvalRequest', 'stopConfirm', 'stopDone', 'pauseAck', 'skipAck', 'skipNote',
       'strikeShow', 'strikeConfirm', 'strikeDone', 'strikeAgain', 'noLinkNow', 'doneHelp', 'strikeLimit',
-      'loopPaused', 'notOpenYet', 'closedBeforeStart', 'wrappingUp', 'unconsentedDiscarded',
+      'loopPaused', 'paused', 'notOpenYet', 'closedBeforeStart', 'wrappingUp', 'unconsentedDiscarded',
     ]) expect(typeof (COPY as Record<string, unknown>)[k]).toBe('string')
   })
 

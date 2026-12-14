@@ -30,6 +30,7 @@ export type EventName =
   | 'participant_promoted'
   | 'refused_closed'
   | 'refused_gate'
+  | 'refused_paused'
   | 'group_left'
   | 'loop_guard_paused'
   | 'rate_limited'

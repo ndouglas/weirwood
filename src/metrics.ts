@@ -19,6 +19,7 @@ export class Metrics implements MetricsSink {
   constructor(
     private readonly db: Database.Database,
     private readonly budget: Budget,
+    private readonly paused: () => boolean = () => false,
   ) {}
 
   private readonly consents = new Map<Tier, number>()
@@ -56,6 +57,8 @@ export class Metrics implements MetricsSink {
       `discards_total ${this.discards}`,
       `active_interviews ${slots.active(now)}`,
       `queued_interviews ${slots.queued().length}`,
+      // 1 while new interviews are paused by hand (the PAUSE_NEW file next to the database).
+      `intake_paused ${this.paused() ? 1 : 0}`,
       `spend_usd_total ${spend.totalUsd.toFixed(4)}`,
       `spend_usd_today ${spend.todayUsd.toFixed(4)}`,
       // 0 until the first good tick after a (re)start; the alert waits out a startup.

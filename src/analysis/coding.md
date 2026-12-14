@@ -14,10 +14,10 @@ In themes, consciousness, paraphrases, quoteCandidates' choice and anonymizedTra
 Up to 8 short noun phrases (at most 8 words each) naming what the participant actually talked about, such as "economic change", "trust in institutions", "AI as a tool", "meaning and purpose", "risk of misuse". Use plain descriptive language. Do not use a theme that only the interviewer raised and the participant never took up.
 
 ## wonderYikes
-Overall emotional register toward AI, judged from the participant's own words: `wonder` (mostly awe, excitement, hope), `yikes` (mostly dread, disgust, worry), `mixed` (both are strong), `neither` (flat, indifferent, or some other register), `unclear` (too little evidence to judge). Pick `unclear` rather than guessing. Pick `mixed` only when both registers are clearly present, not for mild hedging.
+Overall emotional register toward AI, judged from the participant's own words: `wonder` (mostly awe, excitement, hope), `yikes` (mostly dread, disgust, worry), `mixed` (both are strong), `neither` (flat, indifferent, or some other register), `unclear` (too little evidence to judge). Pick `unclear` rather than guessing. Pick `mixed` only when both registers are clearly present, not for mild hedging. Judge how they feel, not what they predict: a high p(doom) said with excitement leans `wonder`; a low one said with dread leans `yikes`.
 
 ## consciousness
-One or two sentences, in your own words, on what the participant thinks about whether AI systems are or could be conscious, including how sure they are. If they did not say, write "Not discussed."
+One to three sentences, in your own words, on what the participant thinks about whether AI systems are or could be conscious, and what, if anything, they think we owe AI systems, including how sure they are. If they discussed neither, write "Not discussed."
 
 ## paraphrases
 Up to 6 short statements, each a faithful restatement of one view the participant expressed, written in the third person ("Thinks that ..."). Rules:
@@ -25,6 +25,7 @@ Up to 6 short statements, each a faithful restatement of one view the participan
 - Do not copy distinctive phrases or sentences; restate in plain words.
 - Include no names, handles, employers, places or other identifying details.
 - Do not include the interviewer's views, and nothing from struck material.
+- If they offered their own edgy or dunkable take, make it one of the paraphrases.
 
 ## quoteCandidates (only when the schema asks for them)
 Up to 5 of the participant's most vivid or representative remarks, each a verbatim passage of at least 20 and at most 280 characters copied exactly from a single participant turn, with that turn's `turnId`. Copy character for character, with no ellipses, no edits and no stitching across turns. Never pick text from an interviewer turn, text containing `[struck]`, or text that identifies the participant or others. If nothing qualifies, return fewer or none.

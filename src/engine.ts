@@ -109,6 +109,8 @@ function confirmation(text: string): 'yes' | 'no' | null {
   return NO.has(w) ? 'no' : null
 }
 const PRE_STRIKE = SECTION_ORDER.slice(0, SECTION_ORDER.indexOf('strike'))
+/** In strike with no cut pending, these (normalized) end the section and send the consent link. */
+const NOTHING_TO_CUT = new Set(['nothing', 'done', 'no', 'nope', 'nah', 'none', 'nothing else', 'all good', 'link'])
 
 const say = (text: string): Outbound[] => splitForDm(text).map((t) => ({ text: t }))
 
@@ -178,8 +180,8 @@ export class Engine {
       }
     }
     if (cmd === 'pause') return reply({ text: COPY.pauseAck })
-    if (cmd === 'link') return reply({ text: COPY.noLinkNow })
     if (p.section === 'strike') return this.strike(p, text, cmd, now)
+    if (cmd === 'link') return reply({ text: COPY.noLinkNow })
     return this.interview(p, text, cmd === 'skip', now)
   }
 
@@ -239,7 +241,8 @@ export class Engine {
       // Anything else, "done" included, gets the question again: a pending cut is never dropped silently.
       return { now, turns: [], outbound: excerptMessages(pending.map((x) => x.quote)).map((t) => ({ text: t })) }
     }
-    if (cmd === 'nothing' || cmd === 'done' || cmd === 'no' || cmd === 'nope') return toConsent()
+    // Only the participant's own word ends strike (a sidecar never does); "link" asks for the next page.
+    if (NOTHING_TO_CUT.has(cmd)) return toConsent()
 
     const history = this.d.transcript.all(p.id)
     const fixed = new Set<string>([COPY.strikePrompt, COPY.strikeDone, COPY.strikeAgain])
@@ -253,7 +256,8 @@ export class Engine {
     const r = await this.call(history, turns, 'strike', now)
     turns.push({ role: 'interviewer', text: r.reply, section: 'strike' })
     const spans = validSpans(r.strikeSpans, [...history, ...provisional(turns, now)])
-    if (spans.length === 0) return { now, turns, outbound: say(r.reply), spendUsd: r.spendUsd, pendingStrike: null }
+    // No cut proposed: say, in code, how to move on (not stored, like the excerpts).
+    if (spans.length === 0) return { now, turns, outbound: [...say(r.reply), { text: COPY.strikeNext }], spendUsd: r.spendUsd, pendingStrike: null }
     const outbound = [...say(r.reply), ...excerptMessages(spans.map((x) => x.quote)).map((t) => ({ text: t }))]
     // The excerpts are sent but not stored as turns, so the transcript gains no extra copy to strike.
     return { now, turns, outbound, spendUsd: r.spendUsd, pendingStrike: spans }

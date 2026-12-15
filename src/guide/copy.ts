@@ -151,6 +151,10 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
   strikeAgain:
     'Okay, nothing has been cut. Tell me again what you\'d like removed, in other words if you can, or say "nothing" if there\'s nothing.',
 
+  /** Sent in code after a strike-section reply that proposes no cut. */
+  strikeNext:
+    'If there\'s nothing (more) you\'d like cut, reply "done" and I\'ll send the link to the page where you choose what may be used.',
+
   /** Sent with the consent link when the strike section has used its model calls (STRIKE_MAX_CALLS). */
   strikeLimit:
     "I've reached my limit for hunting down cuts in this conversation, so let's move on. Anything already cut stays cut. Next, the page where you choose what may be used. If something you wanted cut is still in there and that worries you, \"Discard everything\" on that page deletes it all.",

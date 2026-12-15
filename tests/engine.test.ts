@@ -433,6 +433,34 @@ describe('Engine: strike', () => {
     return s
   }
 
+  const noCuts: Script = (req) => ({ reply: req.section === 'strike' ? 'Got it, nothing cut.' : 'r', sidecar: { sectionDone: req.section !== 'strike', captured: {}, strikeSpans: [] } })
+
+  it('a free-text answer with no cuts gets the model reply plus the code-sent way out', async () => {
+    const s = await toStrike(noCuts)
+    const e = await s.say('nah you can use all of it')
+    expect(s.section()).toBe('strike')
+    expect(e.outbound).toEqual([{ text: 'Got it, nothing cut.' }, { text: COPY.strikeNext }])
+    // The way out is not stored, so the transcript keeps its alternation.
+    expect(s.transcript.all(s.pid).some((t) => t.text === COPY.strikeNext)).toBe(false)
+  })
+
+  for (const word of ['link', 'Nah', 'none', 'nothing else', 'all good!', 'Done.']) {
+    it(`"${word}" in strike, nothing pending, goes to consent with no model call`, async () => {
+      const s = await toStrike(noCuts)
+      const calls = s.model.requests.length
+      const e = await s.say(word)
+      expect(s.section()).toBe('awaiting_consent')
+      expect(e.outbound).toEqual([{ link: 'consent' }])
+      expect(s.model.requests.length).toBe(calls)
+    })
+  }
+
+  it('"link" outside strike still says there is no link yet', async () => {
+    const s = setup()
+    await s.begin()
+    expect((await s.say('link')).outbound).toEqual([{ text: COPY.noLinkNow }])
+  })
+
   it('shows excerpts, applies them on "yes" before consent, and stores pending spans sealed', async () => {
     const s = await toStrike((req) => {
       if (req.section !== 'strike') return { reply: 'r', sidecar: { sectionDone: true, captured: {} } }
@@ -601,7 +629,7 @@ describe('Engine: review fixes', () => {
     await s.say('Al [struck] me')
     s.participants.setSection(s.pid, 'strike')
     const e = await s.say('cut Al')
-    expect(e.outbound).toEqual([{ text: 'r' }])
+    expect(e.outbound).toEqual([{ text: 'r' }, { text: COPY.strikeNext }])
     expect(s.db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'engine:strike:%'").get()).toEqual({ n: 0 })
   })
 

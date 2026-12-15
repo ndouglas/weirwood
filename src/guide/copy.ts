@@ -18,6 +18,9 @@
 
 import type { Tier } from '../types.js'
 
+/** The interview's parts as participants see them: warm-up through open floor (the cut step isn't counted). */
+export const INTERVIEW_PARTS = 6
+
 const NATHAN = '@tenesm.us'
 
 /** Runtime values the copy needs. Dates are preformatted for humans by the caller. */
@@ -95,6 +98,22 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
     `Sorry: the study stopped starting new interviews before your turn came up, so I can't take you through it after all. I've deleted everything about you from Nathan's server, your form answers included, and I'm clearing this conversation on my side. Thanks for wanting to take part. Watch ${NATHAN} for the report.`,
 
   /** Sent once to everyone still in the study when it closes (after the strike prompt, or with the consent link). */
+  /**
+   * Sent in code after the model's closing reply when a part of the interview ends, so a graceful
+   * close never reads as the end of the whole thing. `done` is the part just finished (1..5); `next`
+   * names the next part. Parts 3 and 5 are followed at once by the passage or the edgy reminder.
+   */
+  progress: (done: number, next: string, readyPrompt: boolean): string =>
+    `✓ Part ${done} of ${INTERVIEW_PARTS} done. Next: ${next}.${readyPrompt ? " Reply whenever you're ready." : ''}`,
+
+  /** Once, to someone mid-interview and quiet for a day, while the window is open. */
+  reminder: (part: number, closes: string): string =>
+    `Hi! Just a nudge: your interview is paused partway, at part ${part} of ${INTERVIEW_PARTS}. Pick it up any time by replying here, before the study closes ${closes}. Or say "stop" to delete everything. No pressure either way.`,
+
+  /** Once, to someone who never filled in the intake form and has been quiet for a day; any reply re-sends the link. */
+  reminderIntake: (closes: string): string =>
+    `Hi! Just a nudge: you haven't filled in the short intake form yet. Reply here any time before the study closes ${closes} and I'll send you a fresh link. Or say "stop" to delete everything. No pressure either way.`,
+
   wrappingUp:
     "A heads-up: the study has stopped taking interviews, so we're wrapping up. Nothing you've said can be used until you choose, and if you haven't chosen within about three days, everything is deleted automatically. If you haven't had your choice link yet, it comes right after the cut-anything step.",
 

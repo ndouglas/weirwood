@@ -83,6 +83,16 @@ function strike(_: BriefParams): string {
   return `${NOTE} Section: strike-that. The participant has been asked whether there's anything they said that they'd like cut, described in their own words. From now on, their earlier messages are shown to you labelled with turn ids. When they describe something to cut, find every passage of their own words that matches and return each in strikeSpans as {turnId, quote}, copied verbatim from that single turn. Cover what they asked for and nothing unrelated; when in doubt about scope, include the whole sentence. Never quote your own messages. Keep your reply to a line or two: the software shows them the excerpts and asks them to confirm, so don't restate the excerpts yourself. If you can't find what they mean, say so and ask them to describe it another way. Don't argue them out of a cut, and don't suggest cuts they didn't ask for. Leave sectionDone false. If they say there's nothing (more) to cut, thank them in a line and stop: the software tells them how to get the next link. Never invent commands or tell them what to type.`
 }
 
+/** How the progress line names each part, by the section that starts it. */
+export const PART_NAMES: Partial<Record<Section, string>> = {
+  warmup: 'warm-up',
+  outlook: 'how you see AI going',
+  stimulus: 'a short passage to react to',
+  ethics: 'ethics',
+  edgy: 'edgy takes',
+  open: 'open floor',
+}
+
 const BRIEFS: Partial<Record<Section, (p: BriefParams) => string>> = { warmup, outlook, stimulus, ethics, edgy, open, strike }
 
 /** The per-section instructions appended as a mid-conversation system note on entering a section. */

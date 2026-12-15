@@ -24,14 +24,23 @@ import { pidTag, type Participants, type Section } from './store/participants.js
 
 export const UNCONSENTED_AFTER_MS = 3 * 24 * 60 * 60 * 1000
 
+/** Quiet this long, mid-window, before the one reminder. */
+export const REMIND_AFTER_MS = 24 * 60 * 60 * 1000
+
 export type LifecycleDeps = {
   loop: Loop
   participants: Participants
-  window: { graceEnds: Date }
+  window: { graceEnds: Date; closes?: Date }
+  /** WINDOW_CLOSES as participants read it, e.g. "Monday, December 21". Reminders need both. */
+  closesLabel?: string
 }
+
+/** Sections that get the reminder: not started (intake), or partway (warm-up through open floor). */
+const REMINDABLE: Section[] = ['awaiting_intake', ...SECTION_ORDER.filter((s) => s !== 'strike')]
 
 export async function runLifecycle(now: number, d: LifecycleDeps): Promise<void> {
   const graceEnds = d.window.graceEnds.getTime()
+  if (d.window.closes && d.closesLabel && now < d.window.closes.getTime()) await remind(now, d, d.closesLabel)
   if (now < graceEnds) return
   await d.loop.exclusive(async (ops) => {
     for (const id of d.participants.listByState().map((x) => x.id)) {
@@ -65,6 +74,27 @@ export async function runLifecycle(now: number, d: LifecycleDeps): Promise<void>
         }
       } catch (e) {
         log.error('turn_failed', e, { pid: tag }) // one participant's failure must not stop the rest
+      }
+    }
+  })
+}
+
+/**
+ * While the window is open: one reminder to each participant who stopped partway (or never filled in
+ * intake) and has been quiet for REMIND_AFTER_MS. Never twice (meta `loop:reminded:<pid>`, cleared with
+ * the participant); never to the queued or to anyone whose message is still waiting for the tick.
+ */
+async function remind(now: number, d: LifecycleDeps, closes: string): Promise<void> {
+  await d.loop.exclusive(async (ops) => {
+    for (const p of d.participants.listByState({ sections: REMINDABLE, queued: false })) {
+      const tag = pidTag(p.id)
+      try {
+        if (now - p.lastActiveAt < REMIND_AFTER_MS || ops.reminded(p.id) || ops.hasPendingInbound(p.id)) continue
+        const text = p.section === 'awaiting_intake' ? COPY.reminderIntake(closes) : COPY.reminder(SECTION_ORDER.indexOf(p.section) + 1, closes)
+        ops.remind(p.id, text, now)
+        log.event('participant_reminded', { pid: tag })
+      } catch (e) {
+        log.error('turn_failed', e, { pid: tag })
       }
     }
   })

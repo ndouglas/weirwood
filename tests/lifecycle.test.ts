@@ -223,3 +223,68 @@ describe('lifecycle: races and skips', () => {
     expect(w.participants.get(a.pid).section).toBe('strike')
   })
 })
+
+describe('lifecycle: the one mid-window reminder', () => {
+  const LABEL = 'Monday, January 11'
+  const remindLife = (w: World, now: number) =>
+    runLifecycle(now, { loop: w.loop, participants: w.participants, window: { graceEnds: WINDOW.graceEnds, closes: WINDOW.closes }, closesLabel: LABEL })
+
+  async function arrive(w: World, i: number) {
+    const did = `did:plc:p${i}`
+    const convo = `convo-${i}`
+    w.chat.setProfile(did, OLD)
+    w.chat.queueEvents([{ kind: 'message', convoId: convo, senderDid: did, messageId: `m-${i}`, text: 'hi', sentAt: new Date(T0) }])
+    await w.loop.tick(T0)
+    return { pid: w.participants.byDid(did)!.id, convo }
+  }
+
+  it('reminds someone partway once, after a quiet day, with their part number', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const a = await join(w, 1)
+    w.participants.setSection(a.pid, 'ethics')
+    const sent0 = w.sentTo(a.convo).length
+    const quiet = w.participants.get(a.pid).lastActiveAt
+    await remindLife(w, quiet + DAY - MIN)
+    await w.loop.tick(quiet + DAY - MIN)
+    expect(w.sentTo(a.convo)).toHaveLength(sent0)
+    for (let i = 0; i < 3; i++) {
+      await remindLife(w, quiet + DAY + i * 60 * MIN)
+      await w.loop.tick(quiet + DAY + i * 60 * MIN)
+    }
+    expect(w.sentTo(a.convo).slice(sent0)).toEqual([COPY.reminder(4, LABEL)])
+    expect(w.participants.get(a.pid).section).toBe('ethics')
+  })
+
+  it('reminds someone who never filled in intake with the intake version', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const a = await arrive(w, 1)
+    expect(w.participants.get(a.pid).section).toBe('awaiting_intake')
+    const sent0 = w.sentTo(a.convo).length
+    await remindLife(w, T0 + DAY + MIN)
+    await w.loop.tick(T0 + DAY + MIN)
+    expect(w.sentTo(a.convo).slice(sent0)).toEqual([COPY.reminderIntake(LABEL)])
+  })
+
+  it('skips strike, awaiting consent, done, the queued, and everyone once the window has closed', async () => {
+    const w = world()
+    await w.loop.tick(T0)
+    const ps = [await join(w, 1), await join(w, 2), await join(w, 3), await join(w, 4), await join(w, 5)]
+    w.participants.setSection(ps[0]!.pid, 'strike')
+    w.participants.setSection(ps[1]!.pid, 'awaiting_consent')
+    w.participants.setSection(ps[2]!.pid, 'done')
+    w.db.prepare('UPDATE participants SET queued = 1 WHERE id = ?').run(ps[3]!.pid)
+    const sent0 = ps.map((p) => w.sentTo(p.convo).length)
+    await remindLife(w, T0 + DAY + MIN)
+    await w.loop.tick(T0 + DAY + MIN)
+    expect(ps.slice(0, 4).map((p, i) => w.sentTo(p.convo).length - sent0[i]!)).toEqual([0, 0, 0, 0])
+    // The fifth was reminded during the window; a sixth, quiet past the close, never is.
+    expect(w.sentTo(ps[4]!.convo).slice(sent0[4]!)).toEqual([COPY.reminder(1, LABEL)])
+    const late = await join(w, 6)
+    const late0 = w.sentTo(late.convo).length
+    await remindLife(w, WINDOW.closes.getTime() + MIN)
+    await w.loop.tick(WINDOW.closes.getTime() + MIN)
+    expect(w.sentTo(late.convo)).toHaveLength(late0)
+  })
+})

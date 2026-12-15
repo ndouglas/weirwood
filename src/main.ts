@@ -150,7 +150,9 @@ export function wire(config: Config, o: Overrides = {}, opts: { mustExist?: bool
 
 /** The hourly close/nudge/discard pass; it runs inside the Loop's serial chain (see lifecycle.ts). */
 export function lifecycle(svc: Service): Promise<void> {
-  return runLifecycle(svc.clock(), { loop: svc.loop, participants: svc.participants, window: { graceEnds: svc.config.graceEnds } })
+  const { windowCloses, graceEnds, timezone } = svc.config
+  const closesLabel = windowCloses.toLocaleDateString('en-US', { timeZone: timezone, weekday: 'long', month: 'long', day: 'numeric' })
+  return runLifecycle(svc.clock(), { loop: svc.loop, participants: svc.participants, window: { graceEnds, closes: windowCloses }, closesLabel })
 }
 
 export function analyze(svc: Service): Promise<{ processed: number; capped: boolean }> {

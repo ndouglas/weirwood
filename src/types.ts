@@ -37,6 +37,7 @@ export type EventName =
   | 'cursor_seeded'
   | 'closed_before_start'
   | 'participant_nudged'
+  | 'participant_reminded'
   | 'unconsented_discard'
   | 'persist_failed'
   | 'web_error'

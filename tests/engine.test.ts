@@ -111,7 +111,7 @@ describe('Engine: sections', () => {
     await s.begin()
     const e = await s.say('hello')
     expect(s.section()).toBe('outlook')
-    expect(e.outbound).toEqual([{ text: 'hi back' }])
+    expect(e.outbound).toEqual([{ text: 'hi back' }, { text: COPY.progress(1, 'how you see AI going', true) }])
     expect(s.participants.fields(s.pid)).toEqual({})
     expect(s.participants.fields(s.pid)).not.toHaveProperty('pDoom')
   })
@@ -127,6 +127,35 @@ describe('Engine: sections', () => {
       expect(e.outbound).toEqual([{ text: 'still here' }])
     }
     expect(s.participants.fields(s.pid)).toEqual({})
+  })
+
+  it('each finished part gets a code-sent progress line after the closing reply, not stored, none before strike', async () => {
+    const s = setup({ script: () => ({ reply: 'closing', sidecar: { sectionDone: true, captured: {} } }) })
+    await s.begin()
+    const lines: string[] = []
+    for (let i = 0; i < 6; i++) {
+      const e = await s.say(`message ${i}`)
+      expect(e.outbound[0]).toEqual({ text: 'closing' })
+      lines.push(...e.outbound.map((o) => ('text' in o ? o.text : '')).filter((t) => t.startsWith('✓')))
+    }
+    expect(s.section()).toBe('strike')
+    expect(lines).toEqual([
+      "✓ Part 1 of 6 done. Next: how you see AI going. Reply whenever you're ready.",
+      '✓ Part 2 of 6 done. Next: a short passage to react to.',
+      "✓ Part 3 of 6 done. Next: ethics. Reply whenever you're ready.",
+      '✓ Part 4 of 6 done. Next: edgy takes.',
+      "✓ Part 5 of 6 done. Next: open floor. Reply whenever you're ready.",
+    ])
+    expect(s.transcript.all(s.pid).some((t) => t.text.startsWith('✓'))).toBe(false)
+    s.checkR15()
+  })
+
+  it('the progress line comes before the stimulus passage', async () => {
+    const s = setup({ script: () => ({ reply: 'closing', sidecar: { sectionDone: true, captured: {} } }) })
+    await s.begin()
+    s.participants.setSection(s.pid, 'outlook')
+    const e = await s.say('done with outlook')
+    expect(e.outbound.map((o) => ('text' in o ? o.text : ''))).toEqual(['closing', COPY.progress(2, 'a short passage to react to', false), ...splitForDm(STIMULUS_PARAGRAPH)])
   })
 
   it('a sidecar can never reach awaiting_consent or done except through the strike flow', async () => {

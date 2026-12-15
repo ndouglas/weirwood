@@ -16,7 +16,7 @@ import { EngineState, type Span } from './engine/state.js'
 import { excerptMessages, graphemes, splitForDm } from './engine/text.js'
 import { COPY } from './guide/copy.js'
 import { CARDS, deal } from './guide/deck.js'
-import { SECTION_ORDER, sectionBrief, STIMULUS_PARAGRAPH } from './guide/guide.js'
+import { PART_NAMES, SECTION_ORDER, sectionBrief, STIMULUS_PARAGRAPH } from './guide/guide.js'
 import type { InterviewModel } from './model.js'
 import { Outbox, type Outbound } from './store/outbox.js'
 import type { Participant, Participants } from './store/participants.js'
@@ -211,6 +211,10 @@ export class Engine {
     const sendCopy = (t: string) => {
       turns.push({ role: 'interviewer', text: t, section: next })
       outbound.push(...say(t))
+    }
+    if (next !== 'strike') {
+      // Not stored: a code-sent status line, like skipAck (the next part's own copy, below, is stored).
+      outbound.push({ text: COPY.progress(SECTION_ORDER.indexOf(s) + 1, PART_NAMES[next]!, next !== 'stimulus' && next !== 'edgy') })
     }
     if (next === 'stimulus') sendCopy(STIMULUS_PARAGRAPH)
     if (next === 'edgy') {

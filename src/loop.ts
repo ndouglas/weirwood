@@ -64,6 +64,10 @@ export type LifecycleOps = {
   /** Move a pre-strike participant into strike via the engine (no model call). False if it threw. */
   strike(pid: string, now: number): Promise<boolean>
   nudged(pid: string): boolean
+  /** The one mid-window reminder (separate from the closing nudge). */
+  reminded(pid: string): boolean
+  /** Enqueue the reminder and record it, in one transaction. */
+  remind(pid: string, text: string, now: number): void
   /** Enqueue the texts (plus a fresh consent link if asked) and record the nudge, in one transaction. */
   nudge(pid: string, texts: string[], now: number, withConsentLink: boolean): void
 }
@@ -86,6 +90,7 @@ const MAX_POLL_PAGES = 50
 const CURSOR_KEY = 'loop:cursor'
 const PRE_STRIKE = SECTION_ORDER.slice(0, SECTION_ORDER.indexOf('strike'))
 const nudgedKey = (pid: string) => `loop:nudged:${pid}`
+const remindedKey = (pid: string) => `loop:reminded:${pid}`
 const admittedKey = (pid: string) => `loop:admitted:${pid}`
 
 export class Loop {
@@ -209,6 +214,12 @@ export class Loop {
       discard: (pid, farewell, unlessDone) => this.discardNow(pid, farewell, unlessDone),
       strike: async (pid, now) => (await this.run(pid, now, () => this.d.engine.forceStrike(pid, null, now), [])) !== 'failed',
       nudged: (pid) => this.meta(nudgedKey(pid)) !== null,
+      reminded: (pid) => this.meta(remindedKey(pid)) !== null,
+      remind: (pid, text, now) =>
+        this.d.db.transaction(() => {
+          this.outbox.enqueue(pid, { text }, now)
+          this.setMeta(remindedKey(pid), '1')
+        })(),
       nudge: (pid, texts, now, withConsentLink) =>
         this.d.db.transaction(() => {
           for (const text of texts) this.outbox.enqueue(pid, { text }, now)

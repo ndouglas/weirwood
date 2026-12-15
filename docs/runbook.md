@@ -170,6 +170,11 @@ During the window, watch `active_interviews`, `queued_interviews`, `spend_usd_to
 close on their own at 85% of the budget ($255); at $270 interviews make no more model calls (R23). Alerts fire at $150,
 $225, $270 total and $100 in a day, and when the DM loop stalls for over 10 minutes (`WeirwoodLoopStalled`).
 
+While the window is open, the hourly lifecycle pass sends one reminder (`reminder`, or `reminderIntake` for someone who
+never filled in intake) to each participant quiet for 24 hours in intake or warm-up through open floor, and logs
+`participant_reminded`. It never repeats, and it skips strike, consent, the queued, and anyone with a message waiting.
+Each finished part also gets a code-sent progress line (`progress`): "✓ Part N of 6 done. Next: …".
+
 ### More (or fewer) interviews at once
 
 Twenty run at once by default; the rest wait in line. If twenty are running smoothly (no `turn_failed`, no

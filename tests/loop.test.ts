@@ -24,7 +24,7 @@ const OLD = { createdAt: new Date(T0 - 400 * DAY), postsCount: 100 }
 
 type World = ReturnType<typeof world>
 
-function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; wrap?: (e: Engine) => LoopEngine; paused?: () => boolean; maxActive?: () => number } = {}) {
+function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; wrap?: (e: Engine) => LoopEngine; paused?: () => boolean; maxActive?: () => number; allowed?: (did: string) => boolean } = {}) {
   const db = opts.db ?? tempDb()
   const keys = opts.keys ?? testKeyring()
   const chat = opts.chat ?? new FakeChat()
@@ -48,6 +48,7 @@ function world(opts: { db?: Database.Database; keys?: Keyring; chat?: FakeChat; 
     metrics,
     paused: opts.paused,
     maxActive: opts.maxActive,
+    allowed: opts.allowed,
     copy: { aboutUrl: 'https://w.test/about', deleteBy: 'June 30, 2027' },
     linkFor: (pid, kind) => {
       links.push({ pid, kind })
@@ -275,6 +276,24 @@ describe('Loop: arrivals', () => {
     await w.loop.tick(T0 + 2 * MIN)
     expect(w.participants.byDid('did:plc:new')).not.toBeNull()
     expect(w.sentTo('c-n')[1]).toBe(COPY.welcome({ aboutUrl: 'https://w.test/about', deleteBy: 'June 30, 2027' }))
+  })
+
+  it('an allowlisted account skips the account gate (only the gate); others are still refused', async () => {
+    const w = world({ allowed: (did) => did === 'did:plc:friend' })
+    await ready(w)
+    w.chat.setProfile('did:plc:friend', { createdAt: new Date(T0 - DAY), postsCount: 1 })
+    w.chat.setProfile('did:plc:young', { createdAt: new Date(T0 - DAY), postsCount: 1 })
+    w.chat.queueEvents([w.message('c-f', 'did:plc:friend', 'hi'), w.message('c-y', 'did:plc:young', 'hi')])
+    await w.loop.tick(T0)
+    expect(w.participants.byDid('did:plc:friend')).not.toBeNull()
+    expect(w.sentTo('c-y')).toEqual([COPY.gateRefused])
+    // The allowlist never lifts a pause (or the window, or the budget).
+    const w2 = world({ paused: () => true, allowed: () => true })
+    await ready(w2)
+    w2.chat.setProfile('did:plc:friend', { createdAt: new Date(T0 - DAY), postsCount: 1 })
+    w2.chat.queueEvents([w2.message('c-f', 'did:plc:friend', 'hi')])
+    await w2.loop.tick(T0)
+    expect(w2.sentTo('c-f')).toEqual([COPY.paused])
   })
 
   it('a pause does not touch someone already in an interview', async () => {

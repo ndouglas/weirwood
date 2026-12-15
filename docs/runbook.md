@@ -191,6 +191,16 @@ until the count drops below it. The unknowns above 20 are the Anthropic rate lim
 account: raise in steps and drop back if errors appear. `WeirwoodQueueing` (ntfy) fires when the line has stood for 10
 minutes, which is the cue to consider this.
 
+### Letting someone past the account gate
+
+Put their DID (not handle), one per line, in `ALLOW` next to the database. It skips only the age and post-count check;
+the window, a pause and the budget still apply. It's read on every arrival, so no restart is needed, but a refusal in the
+last hour is remembered in memory, so restart the pod if they were just refused. Logs `gate_allowed`. Delete the file
+once they're in.
+
+    kubectl -n weirwood exec deploy/weirwood -c weirwood -- sh -c 'echo did:plc:... >> /data/ALLOW'
+    kubectl -n weirwood exec deploy/weirwood -c weirwood -- rm /data/ALLOW
+
 ### Emergency brake: pause new interviews
 
 If the wrong crowd arrives (a hostile quote-post, a flood of bad-faith DMs), stop new interviews without touching anyone

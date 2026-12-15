@@ -110,6 +110,16 @@ export function wire(config: Config, o: Overrides = {}, opts: { mustExist?: bool
       return parseMaxActive(null)
     }
   }
+  // Hand-kept allowlist: DIDs, one per line, in ALLOW next to the database, skip the account gate (only
+  // the gate). Read on every arrival, so no restart; delete the file once they're in.
+  const allowFile = join(dirname(config.dbPath), 'ALLOW')
+  const allowed = (did: string) => {
+    try {
+      return readFileSync(allowFile, 'utf8').split('\n').some((l) => l.trim() === did)
+    } catch {
+      return false
+    }
+  }
   const metrics = new Metrics(db, budget, paused, maxActive)
   const model = o.model ?? new AnthropicModel({ apiKey: config.anthropicApiKey })
   const engine = new Engine({ db, participants, transcript, budget, model, keys, publishedAt: config.publishedAt })
@@ -128,6 +138,7 @@ export function wire(config: Config, o: Overrides = {}, opts: { mustExist?: bool
     metrics,
     paused,
     maxActive,
+    allowed,
   })
   const app = buildApp({
     db,

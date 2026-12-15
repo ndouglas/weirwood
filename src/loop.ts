@@ -52,6 +52,8 @@ export type LoopDeps = {
   paused?: () => boolean
   /** Interviews allowed at once right now (the MAX_ACTIVE file); default MAX_ACTIVE. Read on every check, so no restart. */
   maxActive?: () => number
+  /** Accounts let in past the account gate by hand (the ALLOW file). Read on every arrival. */
+  allowed?: (did: string) => boolean
 }
 
 /** What the lifecycle may do, handed out only inside the Loop's serial chain (see Loop.exclusive). */

@@ -31,6 +31,8 @@ export type ArrivalDeps = {
   linkFor: (pid: string, kind: Extract<Outbound, { link: string }>['link']) => string
   /** True while new interviews are paused by hand; people already in an interview are unaffected. */
   paused?: () => boolean
+  /** Accounts let in by hand past the account gate (the ALLOW file); window, pause and budget still apply. */
+  allowed?: (did: string) => boolean
 }
 
 class PersistFailed extends Error {}
@@ -174,6 +176,7 @@ export class Arrivals {
     else if (this.d.paused?.()) refusal = COPY.paused
     else if (now >= closes.getTime() || !this.d.budget.status(now).acceptingNew) refusal = COPY.closed
     // A profile failure is transient: no answer now; the request re-surfaces and is retried.
+    else if (this.d.allowed?.(did)) log.event('gate_allowed')
     else if (gate(await this.d.chat.profile(did), now) !== 'ok') refusal = COPY.gateRefused
     if (refusal !== null) {
       const text = refusal

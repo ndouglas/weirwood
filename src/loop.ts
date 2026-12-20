@@ -76,7 +76,7 @@ export type LifecycleOps = {
 
 export const TICK_MS = 5000
 /** Participant turns per hour (§9); more waits in `inbound` until the hour rolls. */
-export const TURNS_PER_HOUR = 45
+export const TURNS_PER_HOUR = 120
 /** Joined text per turn; later messages wait for the next turn. At least one message is always taken. */
 export const MAX_TURN_GRAPHEMES = 4000
 const HOUR_MS = 60 * 60 * 1000
@@ -427,7 +427,11 @@ export class Loop {
       return 'requeue'
     }
     if (this.inbound.turnsSince(pid, now - HOUR_MS) >= TURNS_PER_HOUR) {
-      if (!this.limited.has(pid)) log.event('rate_limited', { pid: pidTag(pid) })
+      if (!this.limited.has(pid)) {
+        // Say why it's quiet, once per stretch: silence reads as a crash.
+        log.event('rate_limited', { pid: pidTag(pid) })
+        this.outbox.enqueue(pid, { text: COPY.slowDown }, now)
+      }
       this.limited.add(pid)
       return 'wait'
     }

@@ -81,6 +81,9 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
   queued: (n: number): string =>
     `You're in! Lots of people are talking with me right now, so you're number ${n} in line. I'll message you here the moment a seat opens. Nothing to do until then.`,
 
+  slowDown:
+    "You're quicker than I am! Give me a few minutes to catch up. Your messages are saved, and I'll reply to them all together shortly.",
+
   backTomorrow:
     "Big day: I've hit today's budget for conversations. Your message is saved, and I'll pick up right where we left off after midnight US Eastern. Sorry for the wait!",
 

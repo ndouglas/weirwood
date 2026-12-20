@@ -466,14 +466,16 @@ describe('Loop: turns (Review Focus 2)', () => {
     const calls0 = w.model.requests.length
     for (let i = 0; i < TURNS_PER_HOUR + 1; i++) {
       w.chat.queueEvents([w.message(convo, 'did:plc:p1', `message ${i}`)])
-      await w.loop.tick(T0 + (i + 1) * MIN)
+      await w.loop.tick(T0 + (i + 1) * 25_000)
     }
     expect(w.model.requests.length - calls0).toBe(TURNS_PER_HOUR)
+    expect(w.sentTo(convo).at(-1)).toBe(COPY.slowDown)
     const pending = () => (w.db.prepare('SELECT COUNT(*) AS n FROM inbound WHERE participant_id = ? AND processed_at IS NULL').get(pid) as { n: number }).n
     expect(pending()).toBe(1)
     await w.loop.tick(T0 + 60 * MIN)
     expect(pending()).toBe(1)
     expect(logged('rate_limited')).toBe(1) // a transition, not every tick
+    expect(w.sentTo(convo).filter((t) => t === COPY.slowDown)).toHaveLength(1) // said once, not every tick
     await w.loop.tick(T0 + 61 * MIN + 1)
     expect(pending()).toBe(0)
     expect(w.model.requests.length - calls0).toBe(TURNS_PER_HOUR + 1)

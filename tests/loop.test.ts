@@ -287,7 +287,17 @@ describe('Loop: arrivals', () => {
     await w.loop.tick(T0)
     expect(w.participants.byDid('did:plc:friend')).not.toBeNull()
     expect(w.sentTo('c-y')).toEqual([COPY.gateRefused])
-    // The allowlist never lifts a pause (or the window, or the budget).
+    // After the close, an allowlisted account still gets in; anyone else is told it's closed.
+    const w3 = world({ allowed: (did) => did === 'did:plc:friend' })
+    await ready(w3)
+    const late = WINDOW.closes.getTime() + MIN
+    w3.chat.queueEvents([w3.message('c-f', 'did:plc:friend', 'hi'), w3.message('c-o', 'did:plc:other', 'hi')])
+    await w3.loop.tick(late)
+    expect(w3.participants.byDid('did:plc:friend')).not.toBeNull()
+    expect(w3.participants.byDid('did:plc:other')).toBeNull()
+    expect(w3.sentTo('c-o')).toEqual([COPY.closed])
+    expect(logged('late_allowed')).toBe(1)
+    // The allowlist never lifts a pause (or the opening, or the budget).
     const w2 = world({ paused: () => true, allowed: () => true })
     await ready(w2)
     w2.chat.setProfile('did:plc:friend', { createdAt: new Date(T0 - DAY), postsCount: 1 })

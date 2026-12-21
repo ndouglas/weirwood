@@ -191,10 +191,10 @@ until the count drops below it. The unknowns above 20 are the Anthropic rate lim
 account: raise in steps and drop back if errors appear. `WeirwoodQueueing` (ntfy) fires when the line has stood for 10
 minutes, which is the cue to consider this.
 
-### Letting someone past the account gate
+### Letting someone past the account gate (or in after the close)
 
-Put their DID (not handle), one per line, in `ALLOW` next to the database. It skips only the age and post-count check;
-the window, a pause and the budget still apply. It's read on every arrival, so no restart is needed, but a refusal in the
+Put their DID (not handle), one per line, in `ALLOW` next to the database. It skips the age and post-count check and
+the window's close (logged `late_allowed`); the opening, a pause and the budget still apply. It's read on every arrival, so no restart is needed, but a refusal in the
 last hour is remembered in memory, so restart the pod if they were just refused. Logs `gate_allowed`. Delete the file
 once they're in.
 

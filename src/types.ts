@@ -31,6 +31,7 @@ export type EventName =
   | 'refused_closed'
   | 'refused_gate'
   | 'gate_allowed'
+  | 'late_allowed'
   | 'refused_paused'
   | 'group_left'
   | 'loop_guard_paused'

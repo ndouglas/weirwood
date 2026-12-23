@@ -1,7 +1,8 @@
 import type Database from 'better-sqlite3'
 import { costUsd, type Budget } from '../budget.js'
 import { log } from '../log.js'
-import type { Derived, DerivedStore } from '../store/derived.js'
+import type { Derived, DerivedStore, PReading, Reading } from '../store/derived.js'
+import { CARDS } from '../guide/deck.js'
 import { pidTag, type Participants } from '../store/participants.js'
 import type { Transcript, Turn } from '../store/transcript.js'
 import type { Tier } from '../types.js'
@@ -23,7 +24,10 @@ const CHARS_PER_TOKEN = 3
 const INPUT_USD_PER_TOKEN = 4 / 1e6
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 const graphemes = (s: string): number => [...segmenter.segment(s)].length
-const MAX_QUOTES = 5
+const MAX_QUOTES = 10
+/** A reading field longer than this is dropped (the guide asks for one to three sentences). */
+const MAX_READING = 1200
+const MAX_CARD_REASONS = 12
 const STRUCK = '[struck]'
 
 export const QUOTE_TIERS: Tier[] = ['quotes', 'transcript', 'idgaf']
@@ -61,6 +65,49 @@ export function cleanTranscript(t: string, ownDid: string): boolean {
   return first !== undefined && /^[PI]:/.test(first)
 }
 
+/** One reading string: '' if absent, struck or over length. Null if not a string at all (malformed output). */
+function readingText(v: unknown): string | null {
+  if (typeof v !== 'string') return null
+  const t = v.trim()
+  return t.includes(STRUCK) || graphemes(t) > MAX_READING || /^not discussed\.?$/i.test(t) ? '' : t
+}
+
+function readingObject<K extends string>(v: unknown, keys: readonly K[]): Record<K, string> | null {
+  if (typeof v !== 'object' || v === null) return null
+  const out = {} as Record<K, string>
+  for (const k of keys) {
+    const t = readingText((v as Record<string, unknown>)[k])
+    if (t === null) return null
+    out[k] = t
+  }
+  return out
+}
+
+const P_KEYS = ['meaning', 'reasoning', 'wouldMoveIt', 'feeling'] as const
+const CARD_IDS = new Set(CARDS.map((c) => c.id))
+
+/** The reading, checked field by field; null if its shape is wrong, so the participant is retried. */
+export function shapeReading(raw: unknown): Reading | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const o = raw as Record<string, unknown>
+  const doom = readingObject(o.doom, P_KEYS) as PReading | null
+  const foom = readingObject(o.foom, P_KEYS) as PReading | null
+  const zoo = readingObject(o.zoo, P_KEYS) as PReading | null
+  const stimulus = readingObject(o.stimulus, ['firstFeeling', 'sinceThen', 'stillMath'] as const)
+  const flat = readingObject(o, ['wrongAboutWhy', 'goodOutcome', 'ownEdgyTake', 'shouldHaveAsked', 'beingInterviewed', 'forParticipant'] as const)
+  if (!doom || !foom || !zoo || !stimulus || !flat || !Array.isArray(o.cardReasons)) return null
+  const cardReasons: Reading['cardReasons'] = []
+  const seen = new Set<string>()
+  for (const c of o.cardReasons as unknown[]) {
+    const r = readingObject(c, ['cardId', 'reason'] as const)
+    if (!r || !CARD_IDS.has(r.cardId) || seen.has(r.cardId) || r.reason === '') continue
+    seen.add(r.cardId)
+    cardReasons.push(r)
+    if (cardReasons.length >= MAX_CARD_REASONS) break
+  }
+  return { doom, foom, zoo, stimulus, cardReasons, ...flat }
+}
+
 /** Spend after a thrown call: unknown whether the request was sent, so assume it was and bill the input only. */
 const estimateFailedSpend = (turns: Turn[]): number =>
   (turns.reduce((n, t) => n + t.text.length, 0) / CHARS_PER_TOKEN) * INPUT_USD_PER_TOKEN
@@ -77,12 +124,15 @@ export function shapeDerived(raw: unknown, tier: Tier, turns: Turn[], ownDid = '
   const paraphrases = strings(o.paraphrases)
   if (!themes || !paraphrases || typeof o.consciousness !== 'string') return null
   if (o.wonderYikes !== 'wonder' && o.wonderYikes !== 'yikes' && o.wonderYikes !== 'mixed' && o.wonderYikes !== 'neither' && o.wonderYikes !== 'unclear') return null
+  const reading = shapeReading(o.reading)
+  if (!reading) return null
   const out: Derived = {
     coded: true,
     themes: themes.filter((s) => !s.includes(STRUCK)).slice(0, MAX_THEMES),
     wonderYikes: o.wonderYikes,
     consciousness: o.consciousness.includes(STRUCK) ? '' : o.consciousness,
     paraphrases: paraphrases.filter((s) => !s.includes(STRUCK)).slice(0, MAX_PARAPHRASES),
+    reading,
     quoteCandidates: [],
   }
   if (QUOTE_TIERS.includes(tier)) {

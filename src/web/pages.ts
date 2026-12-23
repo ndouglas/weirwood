@@ -34,6 +34,7 @@ legend{font-weight:bold}label{display:block;margin:.3rem 0}textarea{width:100%;f
 button{font:inherit;padding:.5rem 1.2rem;margin-top:1rem}.note{color:#555;font-size:.9rem}
 .tier{border:1px solid #cfc8b8;padding:.4rem .8rem;margin:.6rem 0}.credit{margin-left:1.5rem}
 form:not(:has(#tier-idgaf:checked)) .credit{opacity:.45}
+.read{font-size:1.05rem;border-left:3px solid #8a7a55;padding-left:.8rem}.about dt{font-weight:600;margin-top:.6rem}.about dd{margin:0 0 0 1rem}
 .tr{white-space:pre-wrap;border:1px solid #cfc8b8;padding:.6rem 1rem;background:#fff;max-height:30rem;overflow:auto}`
 
 /** Strict CSP: no scripts, no frames, no network; the one stylesheet is allowed by hash. */
@@ -152,17 +153,33 @@ export const MAX_CUT = 4000
 
 /** `again`: the form came back because some cut phrases matched nothing; it is refilled with what they sent. */
 export function approvePage(
-  items: { quotes: string[]; transcript: string | null },
-  again?: { unmatched: string[]; cut: string; quotes: number[]; transcript: boolean },
+  items: { quotes: string[]; transcript: string | null; summary: string | null; about: { label: string; text: string }[] },
+  again?: { unmatched: string[]; cut: string; quotes: number[]; transcript: boolean; check?: 'yes' | 'mostly' | 'no' },
 ): string {
   const tick = (on: boolean) => (on ? ' checked' : '')
+  const checks: ['yes' | 'mostly' | 'no', string][] = [
+    ['yes', 'Yes, that\u2019s me'],
+    ['mostly', 'Mostly'],
+    ['no', 'Not really: leave out these summaries of my views'],
+  ]
+  const summary = items.summary
+    ? `<fieldset><legend>How we read you</legend><p class="read">${esc(items.summary)}</p>
+<p class="note">This note is only for you; it isn't published. Did we get you right? (Optional. If not really, the paraphrases and notes about your views below are left out; your numbers, and anything you tick here, still count.)</p>${checks
+        .map(([v, l]) => `<label><input type="radio" name="check" value="${v}"${tick(again?.check === v)}> ${l}</label>`)
+        .join('')}</fieldset>`
+    : ''
+  const about = items.about.length
+    ? `<details><summary>Everything else the report may say about you (${items.about.length})</summary><p class="note">You agreed these could be used, in the study's words, never your own, and never next to anything about who you are. To remove one, copy a word or phrase from it into the cut box.</p><dl class="about">${items.about
+        .map((l) => `<dt>${esc(l.label)}</dt><dd>${esc(l.text)}</dd>`)
+        .join('')}</dl></details>`
+    : ''
   const quotes = items.quotes.length
     ? `<fieldset><legend>Quotes we'd like to use</legend><p class="note">Each would run anonymously, never next to anything about who you are.</p>${items.quotes
         .map((q, i) => `<label><input type="checkbox" name="q" value="${i}"${tick(!!again?.quotes.includes(i))}> &ldquo;${esc(q)}&rdquo;</label>`)
         .join('')}</fieldset>`
     : ''
   const notice = again
-    ? `<p><strong>Nothing has been saved yet.</strong> These cuts don't match anything on this page, so they wouldn't remove anything. Copy the exact words from the quotes or transcript below (whole words), or delete the line:</p><ul>${again.unmatched
+    ? `<p><strong>Nothing has been saved yet.</strong> These cuts don't match anything on this page, so they wouldn't remove anything. Copy the exact words from the page below (whole words), or delete the line:</p><ul>${again.unmatched
         .map((u) => `<li>${esc(u)}</li>`)
         .join('')}</ul>`
     : ''
@@ -175,8 +192,8 @@ export function approvePage(
     'Approve',
     `<h1>Check before anything runs</h1>
 <p>Only what you tick is used. Leave a box unticked and that item is left out. You can do this once, so take your time.</p>
-${notice}<form method="post">${quotes}${transcript}
-<fieldset><legend>Anything else to cut?</legend><p class="note">One word or phrase per line, at least 3 characters. Each is replaced with [struck] in the transcript, and any quote containing it is dropped, ticked or not.</p>
+${notice}<form method="post">${summary}${about}${quotes}${transcript}
+<fieldset><legend>Anything else to cut?</legend><p class="note">One word or phrase per line, at least 3 characters. Each is replaced with [struck] in the transcript, and any quote or note about you containing it is dropped, ticked or not.</p>
 <textarea name="cut" rows="4" maxlength="${MAX_CUT}">${esc(again?.cut ?? '')}</textarea></fieldset>
 <button type="submit">Confirm</button></form>`,
   )

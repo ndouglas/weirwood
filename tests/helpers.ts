@@ -38,3 +38,23 @@ export function tempDbFile(): { db: Database.Database; path: string; dir: string
   const path = join(dir, 't.db')
   return { db: openDb(path), path, dir }
 }
+
+const pReading = (tag: string) => ({ meaning: `${tag} meaning`, reasoning: `${tag} reasoning`, wouldMoveIt: `${tag} moves`, feeling: `${tag} feeling` })
+
+/** A well-formed coder reading (coding.md "reading"), for model fakes and derived fixtures. */
+export function testReading(over: Record<string, unknown> = {}) {
+  return {
+    doom: pReading('doom'),
+    foom: pReading('foom'),
+    zoo: pReading('zoo'),
+    wrongAboutWhy: 'would most like to be wrong about doom',
+    goodOutcome: 'a good outcome is shared abundance',
+    stimulus: { firstFeeling: 'awe first', sinceThen: 'more unease since', stillMath: 'still mathematics' },
+    ownEdgyTake: 'thinks most evals are theatre',
+    cardReasons: [{ cardId: 'c02', reason: 'welfare talk is partly real' }],
+    shouldHaveAsked: 'about their kids',
+    beingInterviewed: 'enjoyed it, felt heard',
+    forParticipant: 'You hold a low p(doom) lightly.',
+    ...over,
+  }
+}

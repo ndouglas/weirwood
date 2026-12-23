@@ -274,7 +274,10 @@ waitjob $J
 kubectl -n $NS logs $J         # approval_round with sent and failed counts
 ```
 
-5. Wait **3 days** for participants to approve or decline (the web pages at `/approve/<token>`).
+5. Wait **a week** for participants to approve or decline (the web pages at `/approve/<token>`). Nearly every quote and
+   transcript depends on this step, so don't run `approve-round` into a holiday (for the first round: not before Jan 2).
+   The page also shows each person the coder's note to them and asks "Did we get you right?"; "not really" withholds
+   their paraphrases, consciousness note and reading. The export's `meta.readingCheck` has the totals; report them.
 6. Export (works with serve up or down). The Job writes `/data/export/bundle.json`, then idles 30 minutes so you can copy it:
 
 ```sh

@@ -3,7 +3,8 @@
 // Shape (R22, following spec §10's re-identification guards; each tier includes the ones below it):
 //   participants[]  one row each: rid, isAgent, captured fields (numbers+; p-values rounded to whole
 //                   percent), and the
-//                   paraphrase-tier fields themes, wonderYikes, consciousness, paraphrases
+//                   paraphrase-tier fields themes, wonderYikes, consciousness, paraphrases, reading
+//                   (reading without forParticipant, which only the participant ever sees)
 //                   (paraphrase+, coded rows only: R21). NO intake: demographics never sit next to
 //                   anyone's words or numbers.
 //   quotes[]        approved quotes (quotes+), unlinked: no rid, no tier, shuffled
@@ -26,7 +27,7 @@ import { CARDS } from '../guide/deck.js'
 import { choicesFor, INTAKE_AGENT, INTAKE_HUMAN, PREFER_NOT, type IntakeQuestion } from '../guide/guide.js'
 import { fetchJson as defaultFetchJson, type FetchJson } from '../http.js'
 import { log } from '../log.js'
-import type { Derived, DerivedStore } from '../store/derived.js'
+import type { Derived, DerivedStore, Reading } from '../store/derived.js'
 import { pidTag, type Participants } from '../store/participants.js'
 import type { CapturedFields, IntakeAnswers, Tier } from '../types.js'
 import { EXPORTED_AT_KEY, REEXPORT_KEY } from './approval.js'
@@ -51,12 +52,21 @@ export type BundleEntry = {
   wonderYikes?: Derived['wonderYikes']
   consciousness?: string
   paraphrases?: string[]
+  /** The coder's section-by-section reading (paraphrase+, coded rows only). `forParticipant` never leaves. */
+  reading?: Omit<Reading, 'forParticipant'>
 }
 
 export const SUPPRESSION_NOTE = '"<5" means suppressed for privacy, not necessarily fewer than 5'
 
 export type Bundle = {
-  meta: { exportedAt: string; n: number; nAgents: number; suppressionNote: typeof SUPPRESSION_NOTE }
+  meta: {
+    exportedAt: string
+    n: number
+    nAgents: number
+    suppressionNote: typeof SUPPRESSION_NOTE
+    /** Answers to "Did we get you right?" on the approve page, over coded participants. Totals only, never per row. */
+    readingCheck: { yes: number; mostly: number; no: number; unanswered: number }
+  }
   participants: BundleEntry[]
   quotes: string[]
   transcripts: string[]
@@ -292,6 +302,7 @@ export async function runExport(deps: ExportDeps, outPath: string): Promise<Expo
     const transcripts: string[] = []
     const credits: string[] = []
     const tabs = { human: [] as TabRecord[], agent: [] as TabRecord[] }
+    const readingCheck = { yes: 0, mostly: 0, no: 0, unanswered: 0 }
     for (const p of deps.participants.listByState({ sections: ['done'] })) {
       if (!p.tier || p.tier === 'discard' || pending.has(p.id)) continue
       const row: BundleEntry = { rid: randomBytes(9).toString('base64url'), isAgent: p.isAgent, fields: roundFields(deps.participants.fields(p.id)) }
@@ -301,10 +312,15 @@ export async function runExport(deps: ExportDeps, outPath: string): Promise<Expo
         const d = deps.derived.get(p.id)
         if (!d?.coded) uncoded++
         else {
+          readingCheck[d.approved?.check ?? 'unanswered']++
           row.themes = d.themes
           row.wonderYikes = tab.wonderYikes = d.wonderYikes
           row.consciousness = d.consciousness
           row.paraphrases = d.paraphrases
+          if (d.reading) {
+            const { forParticipant: _private, ...reading } = d.reading
+            row.reading = reading
+          }
           if (QUOTE_TIERS.includes(p.tier)) {
             for (const i of d.approved?.quotes ?? []) {
               const q = d.quoteCandidates[i]?.quote
@@ -323,7 +339,7 @@ export async function runExport(deps: ExportDeps, outPath: string): Promise<Expo
       ;(p.isAgent ? tabs.agent : tabs.human).push(tab)
     }
     const bundle: Bundle = {
-      meta: { exportedAt: new Date(now).toISOString().slice(0, 10), n: rows.length, nAgents: tabs.agent.length, suppressionNote: SUPPRESSION_NOTE },
+      meta: { exportedAt: new Date(now).toISOString().slice(0, 10), n: rows.length, nAgents: tabs.agent.length, suppressionNote: SUPPRESSION_NOTE, readingCheck },
       participants: shuffle(rows),
       quotes: shuffle(quotes),
       transcripts: shuffle(transcripts),

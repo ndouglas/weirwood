@@ -6,7 +6,7 @@
 import type Database from 'better-sqlite3'
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
-import { applyApproval, approvalItems, approvalSentKey, cutPhrases, markReexportIfExported, unmatchedCuts, type ApprovalItems } from '../analysis/approval.js'
+import { applyApproval, approvalItems, approvalSentKey, cutPhrases, markReexportIfExported, READING_CHECKS, unmatchedCuts, type ApprovalItems, type ReadingCheck } from '../analysis/approval.js'
 import { analysisAttemptsKey } from '../analysis/sealed.js'
 import { COPY } from '../guide/copy.js'
 import { AGENT_ANSWER, choicesFor, HUMAN_ANSWER, INTAKE_AGENT, INTAKE_HUMAN, PREFER_NOT, SECTION_ORDER, type IntakeQuestion } from '../guide/guide.js'
@@ -315,16 +315,18 @@ export function buildApp(deps: WebDeps): Hono {
     const r = approveLookup(c)
     if ('page' in r) return r.page
     const body = await readBody(c)
-    if (!body || Object.keys(body).some((k) => k !== 'q' && k !== 'transcript' && k !== 'cut')) return html(c, invalidPage(), 400)
+    if (!body || Object.keys(body).some((k) => k !== 'q' && k !== 'transcript' && k !== 'cut' && k !== 'check')) return html(c, invalidPage(), 400)
+    if (body.check !== undefined && (r.items.summary === null || typeof body.check !== 'string' || !READING_CHECKS.includes(body.check as ReadingCheck))) return html(c, invalidPage(), 400)
+    const check = body.check as ReadingCheck | undefined
     const qs = body.q === undefined ? [] : Array.isArray(body.q) ? body.q : [body.q]
     if (qs.some((q) => !/^\d{1,2}$/.test(q) || Number(q) >= r.items.quotes.length) || new Set(qs).size !== qs.length) return html(c, invalidPage(), 400)
     if (body.transcript !== undefined && (body.transcript !== '1' || r.items.transcript === null)) return html(c, invalidPage(), 400)
     if (body.cut !== undefined && (typeof body.cut !== 'string' || body.cut.length > MAX_CUT)) return html(c, invalidPage(), 400)
     const cutRaw = typeof body.cut === 'string' ? body.cut : ''
-    const choice = { quotes: qs.map(Number), transcript: body.transcript === '1', cut: cutPhrases(cutRaw) }
+    const choice = { quotes: qs.map(Number), transcript: body.transcript === '1', cut: cutPhrases(cutRaw), check }
     // A cut that matches nothing they were shown would silently do nothing: ask again, keep the token, store nothing.
     const unmatched = unmatchedCuts(r.items, choice.cut)
-    if (unmatched.length > 0) return html(c, approvePage(r.items, { unmatched, cut: cutRaw, quotes: choice.quotes, transcript: choice.transcript }), 422)
+    if (unmatched.length > 0) return html(c, approvePage(r.items, { unmatched, cut: cutRaw, quotes: choice.quotes, transcript: choice.transcript, check }), 422)
 
     // Redeem and write in one transaction, re-checking everything against the row as it is now.
     const stored = deps.db.transaction(() => {

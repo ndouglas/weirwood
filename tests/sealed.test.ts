@@ -6,7 +6,7 @@ import { Participants } from '../src/store/participants.js'
 import { DerivedStore } from '../src/store/derived.js'
 import { Transcript } from '../src/store/transcript.js'
 import type { Tier } from '../src/types.js'
-import { tempDb, testKeyring } from './helpers.js'
+import { tempDb, testKeyring, testReading } from './helpers.js'
 
 const CANARY = 'CANARY-zebra-4471'
 const USAGE = { input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 0 }
@@ -36,7 +36,7 @@ function setup() {
 const okDerived = (over: Record<string, unknown> = {}): CodeResult => ({
   status: 'ok',
   usage: USAGE,
-  derived: { themes: ['t'], wonderYikes: 'wonder', consciousness: 'c', paraphrases: ['p'], quoteCandidates: [], anonymizedTranscript: 'P: hi', ...over },
+  derived: { themes: ['t'], wonderYikes: 'wonder', consciousness: 'c', paraphrases: ['p'], reading: testReading(), quoteCandidates: [], anonymizedTranscript: 'P: hi', ...over },
 })
 
 async function captureAsync(fn: () => Promise<unknown>): Promise<string> {
@@ -110,24 +110,54 @@ describe('runSealedAnalysis', () => {
     expect(s.derived.get(i.pid)!.quoteCandidates).toHaveLength(1)
   })
 
-  it('caps quotes at 5, 280 graphemes max and 20 min; caps themes and paraphrases', () => {
+  it('caps quotes at 10, 280 graphemes max and 20 min; caps themes and paraphrases', () => {
     const long = 'x'.repeat(281)
     const emoji = '👍'.repeat(280) // 280 graphemes, far more UTF-16 units
-    const words = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf'].map((w) => `${w} `.repeat(5).trim())
+    const words = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel', 'india', 'juliet', 'kilo'].map((w) => `${w} `.repeat(5).trim())
     const text = [long, emoji, 'short one', ...words].join('\n')
     const turns = [{ id: 1, role: 'participant' as const, text, section: 'open' as const, at: 1 }]
     const cands = [long, emoji, 'short one', ...words].map((quote) => ({ turnId: 1, quote }))
     const many = Array.from({ length: 12 }, (_, i) => `t${i}`)
-    const d = shapeDerived({ themes: many, wonderYikes: 'yikes', consciousness: '', paraphrases: many, quoteCandidates: cands }, 'quotes', turns) as Derived
-    expect(d.quoteCandidates.map((q) => q.quote)).toEqual([emoji, ...words.slice(0, 4)])
+    const d = shapeDerived({ themes: many, wonderYikes: 'yikes', consciousness: '', paraphrases: many, reading: testReading(), quoteCandidates: cands }, 'quotes', turns) as Derived
+    expect(d.quoteCandidates.map((q) => q.quote)).toEqual([emoji, ...words.slice(0, 9)])
     expect(d.themes).toHaveLength(8)
     expect(d.paraphrases).toHaveLength(6)
+  })
+
+  it('keeps the reading, dropping struck, overlong and "Not discussed." text and unknown or repeated cards', () => {
+    const reading = testReading({
+      ownEdgyTake: 'something [struck] here',
+      goodOutcome: 'Not discussed.',
+      shouldHaveAsked: 'y'.repeat(1201),
+      cardReasons: [
+        { cardId: 'c03', reason: 'probably not conscious yet' },
+        { cardId: 'c03', reason: 'a repeat' },
+        { cardId: 'c99', reason: 'not a card' },
+        { cardId: 'c05', reason: '' },
+      ],
+    })
+    const d = shapeDerived({ themes: [], wonderYikes: 'wonder', consciousness: '', paraphrases: [], reading }, 'paraphrase', []) as Derived
+    expect(d.reading!.ownEdgyTake).toBe('')
+    expect(d.reading!.goodOutcome).toBe('')
+    expect(d.reading!.shouldHaveAsked).toBe('')
+    expect(d.reading!.cardReasons).toEqual([{ cardId: 'c03', reason: 'probably not conscious yet' }])
+    expect(d.reading!.doom).toEqual(testReading().doom)
+    expect(d.reading!.forParticipant).toBe(testReading().forParticipant)
+  })
+
+  it('rejects output whose reading is missing or misshapen, so the participant is retried', () => {
+    const base = { themes: [], wonderYikes: 'wonder', consciousness: '', paraphrases: [] }
+    expect(shapeDerived(base, 'paraphrase', [])).toBeNull()
+    expect(shapeDerived({ ...base, reading: testReading({ doom: 'high' }) }, 'paraphrase', [])).toBeNull()
+    expect(shapeDerived({ ...base, reading: testReading({ stimulus: { firstFeeling: 'x' } }) }, 'paraphrase', [])).toBeNull()
+    expect(shapeDerived({ ...base, reading: testReading({ cardReasons: 'c01' }) }, 'paraphrase', [])).toBeNull()
+    expect(shapeDerived({ ...base, reading: testReading({ forParticipant: 3 }) }, 'paraphrase', [])).toBeNull()
   })
 
   it('rejects malformed output, and a transcript tier without a transcript', () => {
     expect(shapeDerived({ themes: 'x' }, 'paraphrase', [])).toBeNull()
     expect(shapeDerived({ themes: [], wonderYikes: 'meh', consciousness: '', paraphrases: [] }, 'paraphrase', [])).toBeNull()
-    expect(shapeDerived({ themes: [], wonderYikes: 'wonder', consciousness: '', paraphrases: [] }, 'idgaf', [])).toBeNull()
+    expect(shapeDerived({ themes: [], wonderYikes: 'wonder', consciousness: '', paraphrases: [], reading: testReading() }, 'idgaf', [])).toBeNull()
   })
 
   it('is idempotent and only handles done participants with a tier', async () => {
@@ -366,7 +396,8 @@ describe('AnthropicAnalysisModel', () => {
     const b = bodies[0]!
     expect(b.model).toBe('claude-opus-5-5')
     expect(b.thinking).toEqual({ type: 'adaptive' })
-    expect(b.output_config.effort).toBe('medium')
+    expect(b.output_config.effort).toBe('high')
+    expect(b.max_tokens).toBe(24000)
     expect(b.output_config.format.type).toBe('json_schema')
     expect(Object.keys(b.output_config.format.schema.properties)).toContain('quoteCandidates')
     expect(Object.keys(b.output_config.format.schema.properties)).not.toContain('anonymizedTranscript')
@@ -391,7 +422,7 @@ describe('AnthropicAnalysisModel', () => {
   })
 
   it('schemas gate by tier', () => {
-    expect(Object.keys(analysisSchema('paraphrase').properties)).toEqual(['themes', 'wonderYikes', 'consciousness', 'paraphrases'])
+    expect(Object.keys(analysisSchema('paraphrase').properties)).toEqual(['themes', 'wonderYikes', 'consciousness', 'paraphrases', 'reading'])
     expect(Object.keys(analysisSchema('idgaf').properties)).toContain('anonymizedTranscript')
     expect(CODING_PROMPT.length).toBeGreaterThan(100)
   })

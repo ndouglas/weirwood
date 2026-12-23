@@ -145,7 +145,7 @@ Want to change it? DM "change" ${until} and I'll send a fresh link. Everything i
     `The report is out now, so choices can't be changed through me any more. If you'd like something removed from it, message Nathan (${NATHAN}) and he'll edit the page by hand.`,
 
   approvalRequest:
-    'Hi again! The report is nearly ready. You said quotes or your anonymized transcript could be used, so here they are to check first (link in the next message). Tick only what you\'re happy with; anything unticked is left out, and you can cut more. The link lasts 24 hours; DM "link" for a fresh one.',
+    'Hi again! The report is nearly ready. You said quotes or your anonymized transcript could be used, so here they are to check first (link in the next message), with a short note on how we read you: tell us if we got you right. Tick only what you\'re happy with; anything unticked is left out, and you can cut more. The link lasts 24 hours; DM "link" for a fresh one.',
 
   stopConfirm:
     'Just checking: "stop" deletes everything (this interview, your intake answers, your numbers) right now, and it can\'t be undone. Send "stop" again within 10 minutes to confirm. Anything else and we carry on.',

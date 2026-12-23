@@ -19,6 +19,7 @@ import { analyze, approveRound, exportTo, installCrashHandlers, lifecycle, serve
 import { FakeModel, type TurnRequest, type TurnResult } from '../src/model.js'
 import { clearHeartbeat, heartbeat, HEARTBEAT_KEY, purge, PurgeAborted, ServeRunning, serveIsLive } from '../src/purge.js'
 import { createServer } from 'node:net'
+import { testReading } from './helpers.js'
 
 const MIN = 60_000
 const HOUR = 60 * MIN
@@ -148,6 +149,7 @@ describe('end to end', () => {
             wonderYikes: 'mixed',
             consciousness: `unsure ${C}-conscious`,
             paraphrases: [`wonder and dread together ${C}-para`],
+            reading: testReading({ ownEdgyTake: `edgy ${C}-reading` }),
             // The second candidate quotes struck words: it must not survive.
             quoteCandidates: [
               { turnId: keep.id, quote: KEEP },

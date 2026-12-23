@@ -11,7 +11,7 @@ import { Participants } from '../src/store/participants.js'
 import type { CapturedFields, IntakeAnswers, Tier } from '../src/types.js'
 import { markReexportIfExported } from '../src/analysis/approval.js'
 import { BUSY_TIMEOUT_MS, openDb } from '../src/db/index.js'
-import { tempDb, tempDbFile, testKeyring } from './helpers.js'
+import { tempDb, tempDbFile, testKeyring, testReading } from './helpers.js'
 
 const NOW = Date.UTC(2027, 1, 20, 13, 45, 12)
 const CANARY = 'CANARY-otter-9902'
@@ -130,6 +130,31 @@ describe('runExport: consent filtering', () => {
     expect(raw).not.toContain('unapproved idgaf words')
     expect(raw).not.toContain('declined words')
     expect(bundle.quotes).toEqual(['the first candidate quote, long enough'])
+  })
+
+  it("ships a paraphrase+ participant's reading, but never the part addressed to them", async () => {
+    const s = setup()
+    s.add({ tier: 'paraphrase', d: coded({ reading: testReading({ forParticipant: `just for you ${CANARY}` }) }) })
+    s.add({ tier: 'paraphrase' }) // coded before the reading existed: exported without one
+    const { raw, bundle } = await s.exp()
+    const withReading = bundle.participants.filter((p) => p.reading)
+    expect(withReading).toHaveLength(1)
+    const { forParticipant: _f, ...expected } = testReading()
+    expect(withReading[0]!.reading).toEqual(expected)
+    expect(raw).not.toContain(CANARY)
+    expect(raw).not.toContain('forParticipant')
+  })
+
+  it('counts "did we get you right?" answers over coded rows, and never puts them on a row', async () => {
+    const s = setup()
+    s.add({ tier: 'quotes', d: coded({ approved: { quotes: [], transcript: false, check: 'yes' } }) })
+    s.add({ tier: 'quotes', d: coded({ approved: { quotes: [], transcript: false, check: 'yes' } }) })
+    s.add({ tier: 'idgaf', d: coded({ approved: { quotes: [], transcript: false, check: 'no' } }) })
+    s.add({ tier: 'paraphrase' })
+    s.add({ tier: 'numbers' })
+    const { raw, bundle } = await s.exp()
+    expect(bundle.meta.readingCheck).toEqual({ yes: 2, mostly: 0, no: 1, unanswered: 1 })
+    expect(raw.match(/"check"/g)).toBeNull()
   })
 
   it('numbers participants carry captured fields but nothing derived', async () => {
@@ -382,7 +407,13 @@ describe('runExport: identity and re-identification', () => {
     expect(bundle.crosstabs.agent.wonder_yikes_baseline!.wrongAbout!['3']!.foom).toBe(5)
     expect(bundle.crosstabs.human.wonder_yikes_baseline!.wrongAbout!['3']!.foom).toBe('<5')
     expect(bundle.crosstabs.agent).not.toHaveProperty('age')
-    expect(bundle.meta).toEqual({ exportedAt: '2027-02-20', n: 10, nAgents: 10, suppressionNote: '"<5" means suppressed for privacy, not necessarily fewer than 5' })
+    expect(bundle.meta).toEqual({
+      exportedAt: '2027-02-20',
+      n: 10,
+      nAgents: 10,
+      suppressionNote: '"<5" means suppressed for privacy, not necessarily fewer than 5',
+      readingCheck: { yes: 0, mostly: 0, no: 0, unanswered: 0 },
+    })
   })
 
   it('p-values in rows are rounded to whole percent', async () => {

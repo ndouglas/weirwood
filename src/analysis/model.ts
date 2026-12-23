@@ -26,12 +26,36 @@ const WITH_TRANSCRIPT: Tier[] = ['transcript', 'idgaf']
  * Structured-output schema for a tier. No minimum/maximum/maxItems/maxLength: those constraints are
  * unsupported there, so counts and lengths are enforced in code (sealed.ts). Fields above the tier are not requested.
  */
+const str = { type: 'string' } as const
+const obj = (keys: string[]) => ({
+  type: 'object',
+  properties: Object.fromEntries(keys.map((k) => [k, str])),
+  required: keys,
+  additionalProperties: false,
+})
+const P_READING = obj(['meaning', 'reasoning', 'wouldMoveIt', 'feeling'])
+const READING_KEYS = ['wrongAboutWhy', 'goodOutcome', 'ownEdgyTake', 'shouldHaveAsked', 'beingInterviewed', 'forParticipant'] as const
+export const READING_SCHEMA = {
+  type: 'object',
+  properties: {
+    doom: P_READING,
+    foom: P_READING,
+    zoo: P_READING,
+    stimulus: obj(['firstFeeling', 'sinceThen', 'stillMath']),
+    cardReasons: { type: 'array', items: obj(['cardId', 'reason']) },
+    ...Object.fromEntries(READING_KEYS.map((k) => [k, str])),
+  },
+  required: ['doom', 'foom', 'zoo', 'stimulus', 'cardReasons', ...READING_KEYS],
+  additionalProperties: false,
+}
+
 export function analysisSchema(tier: Tier) {
   const properties: Record<string, unknown> = {
     themes: { type: 'array', items: { type: 'string' } },
     wonderYikes: { type: 'string', enum: ['wonder', 'yikes', 'mixed', 'neither', 'unclear'] },
     consciousness: { type: 'string' },
     paraphrases: { type: 'array', items: { type: 'string' } },
+    reading: READING_SCHEMA,
   }
   if (WITH_QUOTES.includes(tier)) {
     properties.quoteCandidates = {
@@ -58,7 +82,7 @@ export function transcriptInput(turns: Turn[]): string {
 }
 
 function tierNote(tier: Tier): string {
-  const parts = ['Fill themes, wonderYikes, consciousness and paraphrases.']
+  const parts = ['Fill themes, wonderYikes, consciousness, paraphrases and reading.']
   if (WITH_QUOTES.includes(tier)) parts.push('Also fill quoteCandidates.')
   if (WITH_TRANSCRIPT.includes(tier)) parts.push('Also fill anonymizedTranscript.')
   return parts.join(' ')
@@ -78,9 +102,9 @@ export class AnthropicAnalysisModel implements AnalysisModel {
   async code(turns: Turn[], tier: Tier): Promise<CodeResult> {
     const stream = this.client.beta.messages.stream({
       model: MODEL_ID,
-      max_tokens: WITH_TRANSCRIPT.includes(tier) ? 48000 : 16000,
+      max_tokens: WITH_TRANSCRIPT.includes(tier) ? 64000 : 24000,
       thinking: { type: 'adaptive' },
-      output_config: { effort: 'medium', format: { type: 'json_schema', schema: analysisSchema(tier) } },
+      output_config: { effort: 'high', format: { type: 'json_schema', schema: analysisSchema(tier) } },
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
       system: `${CODING_PROMPT}\n\n${tierNote(tier)}`,

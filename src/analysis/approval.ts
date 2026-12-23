@@ -7,7 +7,8 @@ import type Database from 'better-sqlite3'
 import { COPY } from '../guide/copy.js'
 import { log } from '../log.js'
 import type { Loop } from '../loop.js'
-import type { Derived, DerivedStore } from '../store/derived.js'
+import { CARDS } from '../guide/deck.js'
+import type { Derived, DerivedStore, Reading } from '../store/derived.js'
 import { pidTag, type Participants } from '../store/participants.js'
 import type { Tier } from '../types.js'
 import { QUOTE_TIERS, TRANSCRIPT_TIERS } from './sealed.js'
@@ -22,14 +23,56 @@ const MIN_CUT = 3
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 const graphemes = (s: string): number => [...segmenter.segment(s)].length
 
-export type ApprovalItems = { quotes: string[]; transcript: string | null }
+export type ReadingCheck = 'yes' | 'mostly' | 'no'
+export const READING_CHECKS: ReadingCheck[] = ['yes', 'mostly', 'no']
+
+/** One labelled line of what the study would say about the participant, as the approve page lists it. */
+export type ReadLine = { label: string; text: string }
+
+/**
+ * What this participant is shown. `summary` is the coder's note to them (never exported); `about` is every
+ * exported line of their coding (themes, paraphrases, consciousness, reading), so they can check it and cut from it.
+ */
+export type ApprovalItems = { quotes: string[]; transcript: string | null; summary: string | null; about: ReadLine[] }
+
+const P_LABEL = { meaning: 'what you mean by it', reasoning: 'why', wouldMoveIt: 'what would move it', feeling: 'how it feels' } as const
+const CARD_TEXT = new Map(CARDS.map((c) => [c.id, c.text]))
+
+/** The reading as labelled lines, empty fields left out. `forParticipant` is not among them: it is the summary. */
+export function readingLines(r: Reading): ReadLine[] {
+  const out: ReadLine[] = []
+  const add = (label: string, text: string) => {
+    if (text) out.push({ label, text })
+  }
+  for (const k of ['doom', 'foom', 'zoo'] as const) for (const f of Object.keys(P_LABEL) as (keyof typeof P_LABEL)[]) add(`p(${k}), ${P_LABEL[f]}`, r[k][f])
+  add('Why you\'d most like to be wrong about it', r.wrongAboutWhy)
+  add('A good outcome', r.goodOutcome)
+  add('The GRH proof, first feeling', r.stimulus.firstFeeling)
+  add('The GRH proof, since then', r.stimulus.sinceThen)
+  add('The GRH proof, is it still mathematics', r.stimulus.stillMath)
+  add('Your own edgy take', r.ownEdgyTake)
+  for (const c of r.cardReasons) add(`Card: \u201c${CARD_TEXT.get(c.cardId) ?? c.cardId}\u201d`, c.reason)
+  add('What I should have asked', r.shouldHaveAsked)
+  add('Being interviewed by a model', r.beingInterviewed)
+  return out
+}
+
+function aboutLines(d: Derived): ReadLine[] {
+  const out: ReadLine[] = []
+  if (d.themes.length) out.push({ label: 'Themes', text: d.themes.join('; ') })
+  for (const p of d.paraphrases) out.push({ label: 'A view of yours', text: p })
+  if (d.consciousness) out.push({ label: 'On machine consciousness', text: d.consciousness })
+  if (d.reading) out.push(...readingLines(d.reading))
+  return out
+}
 
 /** What this participant is asked to approve, or null if nothing (wrong tier, not coded, already approved, or nothing to show). */
 export function approvalItems(tier: Tier | null, d: Derived | null): ApprovalItems | null {
   if (!tier || !d || !d.coded || d.approved) return null
   const quotes = QUOTE_TIERS.includes(tier) ? d.quoteCandidates.map((q) => q.quote) : []
   const transcript = TRANSCRIPT_TIERS.includes(tier) && d.anonymizedTranscript ? d.anonymizedTranscript : null
-  return quotes.length > 0 || transcript !== null ? { quotes, transcript } : null
+  if (quotes.length === 0 && transcript === null) return null
+  return { quotes, transcript, summary: d.reading?.forParticipant || null, about: aboutLines(d) }
 }
 
 /** The "anything else to cut" field: each non-empty line is a phrase; phrases under 3 graphemes are ignored. */
@@ -124,7 +167,7 @@ const hits = (s: string, phrases: string[]): boolean => findAll(s, phrases).leng
 
 /** Cut phrases that match nothing the participant was shown: the page asks again rather than silently ignore them. */
 export function unmatchedCuts(items: ApprovalItems, phrases: string[]): string[] {
-  const shown = [...items.quotes, ...(items.transcript !== null ? [items.transcript] : [])]
+  const shown = [...items.quotes, ...(items.transcript !== null ? [items.transcript] : []), ...items.about.map((l) => l.text)]
   return phrases.filter((p) => !shown.some((s) => hits(s, [p])))
 }
 
@@ -135,7 +178,7 @@ export function unmatchedCuts(items: ApprovalItems, phrases: string[]): string[]
  * whatever else is exported. Quotes are approved by index into quoteCandidates; a transcript only at
  * transcript and idgaf.
  */
-export function applyApproval(d: Derived, tier: Tier, choice: { quotes: number[]; transcript: boolean; cut: string[] }): Derived {
+export function applyApproval(d: Derived, tier: Tier, choice: { quotes: number[]; transcript: boolean; cut: string[]; check?: ReadingCheck }): Derived {
   const hit = (s: string) => hits(s, choice.cut)
   const quotes = QUOTE_TIERS.includes(tier)
     ? [...new Set(choice.quotes)].filter((i) => Number.isInteger(i) && i >= 0 && i < d.quoteCandidates.length && !hit(d.quoteCandidates[i]!.quote)).sort((a, b) => a - b)
@@ -145,13 +188,39 @@ export function applyApproval(d: Derived, tier: Tier, choice: { quotes: number[]
     themes: d.themes.filter((s) => !hit(s)),
     paraphrases: d.paraphrases.filter((s) => !hit(s)),
     consciousness: hit(d.consciousness) ? '' : d.consciousness,
-    approved: { quotes, transcript: false },
+    approved: { quotes, transcript: false, ...(choice.check ? { check: choice.check } : {}) },
+  }
+  if (d.reading) out.reading = cutReading(d.reading, hit)
+  // "Not really": the coder's account of their views is withheld; their numbers, quotes and transcript are not.
+  if (choice.check === 'no') {
+    out.paraphrases = []
+    out.consciousness = ''
+    delete out.reading
   }
   if (d.anonymizedTranscript !== undefined) {
     out.anonymizedTranscript = strikeAll(d.anonymizedTranscript, choice.cut)
     out.approved!.transcript = choice.transcript && TRANSCRIPT_TIERS.includes(tier)
   }
   return out
+}
+
+/** The reading with every field containing a cut emptied (and such card reasons dropped). */
+function cutReading(r: Reading, hit: (s: string) => boolean): Reading {
+  const clear = (s: string) => (hit(s) ? '' : s)
+  const p = (x: Reading['doom']) => ({ meaning: clear(x.meaning), reasoning: clear(x.reasoning), wouldMoveIt: clear(x.wouldMoveIt), feeling: clear(x.feeling) })
+  return {
+    doom: p(r.doom),
+    foom: p(r.foom),
+    zoo: p(r.zoo),
+    wrongAboutWhy: clear(r.wrongAboutWhy),
+    goodOutcome: clear(r.goodOutcome),
+    stimulus: { firstFeeling: clear(r.stimulus.firstFeeling), sinceThen: clear(r.stimulus.sinceThen), stillMath: clear(r.stimulus.stillMath) },
+    ownEdgyTake: clear(r.ownEdgyTake),
+    cardReasons: r.cardReasons.filter((c) => !hit(c.reason)),
+    shouldHaveAsked: clear(r.shouldHaveAsked),
+    beingInterviewed: clear(r.beingInterviewed),
+    forParticipant: clear(r.forParticipant),
+  }
 }
 
 /** After an export, anything that changes what it would contain marks it stale. Call inside the writing transaction. */

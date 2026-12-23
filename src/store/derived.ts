@@ -2,6 +2,28 @@ import type Database from 'better-sqlite3'
 import type { Keyring } from '../crypto.js'
 import type { Participants } from './participants.js'
 
+/** How one participant held one of the three p's, in the coder's words. */
+export type PReading = { meaning: string; reasoning: string; wouldMoveIt: string; feeling: string }
+
+/**
+ * The guide's sections as the coder read them (coding.md, "reading"), all in the coder's own words: paraphrase
+ * tier and up. Each string is "" when the participant didn't discuss it. `forParticipant` is addressed to the
+ * participant and shown only to them, on their approve page; it never goes into the export.
+ */
+export type Reading = {
+  doom: PReading
+  foom: PReading
+  zoo: PReading
+  wrongAboutWhy: string
+  goodOutcome: string
+  stimulus: { firstFeeling: string; sinceThen: string; stillMath: string }
+  ownEdgyTake: string
+  cardReasons: { cardId: string; reason: string }[]
+  shouldHaveAsked: string
+  beingInterviewed: string
+  forParticipant: string
+}
+
 /** What the sealed analysis keeps about one participant (spec: derived results only, never raw transcript). */
 export type Derived = {
   /** false for rows with no model coding (the numbers tier); export must skip them. */
@@ -10,6 +32,8 @@ export type Derived = {
   wonderYikes: 'wonder' | 'yikes' | 'mixed' | 'neither' | 'unclear'
   consciousness: string
   paraphrases: string[]
+  /** Absent on numbers-tier rows and on rows coded before the reading existed. */
+  reading?: Reading
   quoteCandidates: { turnId: number; quote: string }[]
   anonymizedTranscript?: string
   /**
@@ -17,7 +41,7 @@ export type Derived = {
    * `quoteCandidates` (stable: the row is only ever replaced by the approval itself, and a tier
    * change clears the whole row). Absent means "not yet approved": the export ships no raw words.
    */
-  approved?: { quotes: number[]; transcript: boolean }
+  approved?: { quotes: number[]; transcript: boolean; /** "Did we get you right?" on the approve page; absent if unanswered. */ check?: 'yes' | 'mostly' | 'no' }
 }
 
 /** One sealed row per participant, under the participant's DEK. A row's presence means "processed". */

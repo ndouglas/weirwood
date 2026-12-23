@@ -14,7 +14,7 @@ import { Transcript } from '../src/store/transcript.js'
 import { makeLinkFor, Tokens } from '../src/tokens.js'
 import type { Tier } from '../src/types.js'
 import { buildApp } from '../src/web/server.js'
-import { tempDb, testKeyring } from './helpers.js'
+import { tempDb, testKeyring, testReading } from './helpers.js'
 
 const DAY = 24 * 60 * 60 * 1000
 const NOW = Date.UTC(2027, 1, 1, 15)
@@ -117,7 +117,7 @@ describe('cutPhrases and applyApproval', () => {
   it('matches whole words only: Ann does not hit Anna', () => {
     const d = applyApproval(coded({ anonymizedTranscript: 'P: Anna met Ann and Ann\u2019s dog' }), 'transcript', { quotes: [], transcript: true, cut: ['Ann'] })
     expect(d.anonymizedTranscript).toBe('P: Anna met [struck] and [struck]\u2019s dog')
-    expect(unmatchedCuts({ quotes: [], transcript: 'P: Anna only' }, ['Ann'])).toEqual(['Ann'])
+    expect(unmatchedCuts({ quotes: [], transcript: 'P: Anna only', summary: null, about: [] }, ['Ann'])).toEqual(['Ann'])
   })
 
   it('never approves a transcript below the transcript tier, or quote indexes out of range', () => {
@@ -195,6 +195,56 @@ describe('/approve/:t', () => {
     const t = s.tokens.issue(pid, 'approve', NOW)
     expect((await s.post(`/approve/${t}`, { cut: 'I love it' })).status).toBe(422) // only in the transcript
     expect((await s.post(`/approve/${t}`, { cut: 'the vibes' })).status).toBe(200)
+  })
+
+  it('shows the note to them and everything else the report may say, escaped; no check without a note', async () => {
+    const s = setup()
+    const pid = s.add('quotes', coded({ reading: testReading({ forParticipant: 'You <i>love</i> proofs.', ownEdgyTake: 'evals are theatre' }) }))
+    const html = await (await s.app.request(`/approve/${s.tokens.issue(pid, 'approve', NOW)}`)).text()
+    expect(html).toContain('You &lt;i&gt;love&lt;/i&gt; proofs.')
+    expect(html.match(/type="radio" name="check"/g)).toHaveLength(3)
+    expect(html).toContain('they think it matters') // a paraphrase
+    expect(html).toContain('evals are theatre') // a reading line
+    expect(html).toContain('doom meaning')
+    expect(html).toContain('\u201cModel welfare is mostly marketing.\u201d') // card c02 by its text
+    expect(html).not.toMatch(/<input[^>]*\bchecked\b/)
+    const old = s.add('quotes') // coded before the reading existed: no note, so no question
+    const plain = await (await s.app.request(`/approve/${s.tokens.issue(old, 'approve', NOW)}`)).text()
+    expect(plain).not.toContain('name="check"')
+    expect((await s.post(`/approve/${s.tokens.issue(old, 'approve', NOW)}`, { check: 'yes' })).status).toBe(400)
+  })
+
+  it('a cut in the reading empties that field; a cut matching only the reading is accepted', async () => {
+    const s = setup()
+    const pid = s.add('quotes', coded({ reading: testReading({ ownEdgyTake: 'thinks the Zanzibar lab cheats', cardReasons: [{ cardId: 'c02', reason: 'Zanzibar again' }, { cardId: 'c03', reason: 'unsure' }] }) }))
+    const r = await s.post(`/approve/${s.tokens.issue(pid, 'approve', NOW)}`, { cut: 'Zanzibar', check: 'mostly' })
+    expect(r.status).toBe(200)
+    const d = s.derived.get(pid)!
+    expect(d.reading!.ownEdgyTake).toBe('')
+    expect(d.reading!.cardReasons).toEqual([{ cardId: 'c03', reason: 'unsure' }])
+    expect(d.reading!.doom).toEqual(testReading().doom)
+    expect(d.approved).toEqual({ quotes: [], transcript: false, check: 'mostly' })
+  })
+
+  it('"not really" withholds paraphrases, consciousness and reading, and keeps quotes and transcript', async () => {
+    const s = setup()
+    const pid = s.add('idgaf', coded({ reading: testReading() }))
+    expect((await s.post(`/approve/${s.tokens.issue(pid, 'approve', NOW)}`, { q: '2', transcript: '1', check: 'no' })).status).toBe(200)
+    const d = s.derived.get(pid)!
+    expect(d.paraphrases).toEqual([])
+    expect(d.consciousness).toBe('')
+    expect(d.reading).toBeUndefined()
+    expect(d.approved).toEqual({ quotes: [2], transcript: true, check: 'no' })
+    expect(d.anonymizedTranscript).toBe(coded().anonymizedTranscript)
+  })
+
+  it('rejects an unknown check value and stores nothing', async () => {
+    const s = setup()
+    const pid = s.add('quotes', coded({ reading: testReading() }))
+    const t = s.tokens.issue(pid, 'approve', NOW)
+    expect((await s.post(`/approve/${t}`, { check: 'definitely' })).status).toBe(400)
+    expect(s.derived.get(pid)!.approved).toBeUndefined()
+    expect(s.tokens.peek(t, 'approve', NOW)).toBe(pid)
   })
 
   it('a fresh approve link revokes the older one', () => {
